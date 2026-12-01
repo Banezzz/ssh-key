@@ -4,6 +4,7 @@
 # ssh-hardening — SSH + baseline security hardening for VPS / dedicated servers.
 #
 #   * Public-key-only SSH login, custom port, three hardening levels
+#   * --add-key: append public keys to authorized_keys without changing sshd
 #   * Native support: Debian/Ubuntu, RHEL family (CentOS/Rocky/Alma/Oracle/Fedora/
 #     Amazon Linux/openEuler/Anolis/Alibaba Cloud Linux/OpenCloudOS...), Alpine,
 #     Arch, openSUSE/SLES, Gentoo; systemd / OpenRC / SysV / runit
@@ -29,7 +30,7 @@ umask 077
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 export LC_ALL=C
 
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 DEFAULT_PORT="54271"
 DEFAULT_CONFIRM_TIMEOUT=180
 SSH_SELFTEST_TIMEOUT=5
@@ -49,7 +50,7 @@ SSH_KEY_TYPES_RE='^(ssh-(rsa|dss|ed25519)|ecdsa-sha2-nistp(256|384|521)|sk-ssh-e
 # ----------------------------------------------------------------------------
 # Options
 # ----------------------------------------------------------------------------
-MODE="apply"            # apply | audit | restore
+MODE="apply"            # apply | audit | restore | add-key
 OPT_PORT=""
 OPT_LEVEL=""
 OPT_USER=""
@@ -260,6 +261,7 @@ Modes:
       --audit              Read-only security report; changes nothing
       --dry-run            Ask all questions, show the plan and generated config, change nothing
       --restore [DIR]      Restore SSH config from the latest (or given) backup
+      --add-key            Append new public keys only (no port, sshd, firewall, or other changes)
 
 SSH options:
   -p, --port N             SSH port (default $DEFAULT_PORT; 22 or 1024-65535)
@@ -293,6 +295,8 @@ General:
 Examples:
   sudo bash main.sh
   sudo bash main.sh --audit
+  sudo bash main.sh --add-key -u deploy -k "ssh-ed25519 AAAA... laptop"
+  sudo bash main.sh --add-key -u deploy -k gh:octocat --yes
   sudo bash main.sh -p 2222 -l standard -u deploy -k gh:octocat --yes
   curl -fsSL https://raw.githubusercontent.com/Banezzz/ssh-key/main/main.sh | sudo bash
 EOF
@@ -317,6 +321,7 @@ parse_args() {
       -h|--help) usage; exit 0 ;;
       -V|--version) echo "$SCRIPT_VERSION"; exit 0 ;;
       --audit) MODE="audit" ;;
+      --add-key) MODE="add-key" ;;
       --restore)
         MODE="restore"
         if [ -n "$v" ]; then OPT_RESTORE_DIR="$v"
@@ -924,6 +929,8 @@ check_authorized_keys_file() {
   if [ -n "$(eff authorizedkeyscommand)" ] && [ "$(eff authorizedkeyscommand)" != none ]; then
     warn "An AuthorizedKeysCommand is configured: $(eff authorizedkeyscommand)"
   fi
+  # "warn": report the mismatch and continue (used by --dry-run).
+  [ "${1:-}" = warn ] && return 0
   ask_yn "Continue anyway (only if you know your keys are provided another way)?" n || die "Aborted: AuthorizedKeysFile mismatch."
 }
 
@@ -1158,7 +1165,9 @@ select_target_user() {
   TARGET_KEY_FILE="$TARGET_HOME/.ssh/authorized_keys"
 }
 
-collect_target_keys() {
+collect_target_keys() { # collect_target_keys [require-new]
+  # require-new=1 (--add-key): at least one key that is not already installed.
+  local require_new="${1:-0}"
   section "SSH keys for '$TARGET_USER'"
   if [ -f "$TARGET_KEY_FILE" ]; then
     say "  Existing keys in $TARGET_KEY_FILE:"
@@ -1177,7 +1186,12 @@ collect_target_keys() {
   done
 
   if [ ${#OPT_KEYS[@]} -eq 0 ] && [ ${#OPT_KEY_FILES[@]} -eq 0 ]; then
-    if [ "$TARGET_EXISTING_KEYS" -gt 0 ]; then
+    if [ "$require_new" = 1 ]; then
+      if [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
+        die "Add-key mode needs a new public key. Pass -k/--key or --key-file."
+      fi
+      read_keys_interactive TARGET_NEW_KEYS "$TARGET_KEY_FILE"
+    elif [ "$TARGET_EXISTING_KEYS" -gt 0 ]; then
       if ! ask_yn "Use the existing key(s) without adding new ones?" y; then
         read_keys_interactive TARGET_NEW_KEYS "$TARGET_KEY_FILE"
       fi
@@ -1185,6 +1199,10 @@ collect_target_keys() {
       warn "No usable key found for '$TARGET_USER'. You must add at least one."
       read_keys_interactive TARGET_NEW_KEYS "$TARGET_KEY_FILE"
     fi
+  fi
+  if [ "$require_new" = 1 ]; then
+    [ ${#TARGET_NEW_KEYS[@]} -gt 0 ] || die "No new SSH key to add. Nothing was changed."
+    return 0
   fi
   [ $(( TARGET_EXISTING_KEYS + ${#TARGET_NEW_KEYS[@]} )) -gt 0 ] || die "No usable SSH key for '$TARGET_USER'. Cannot continue."
 }
@@ -2161,6 +2179,122 @@ final_report() {
 }
 
 # ----------------------------------------------------------------------------
+# Add public keys only (no sshd, port, firewall, or module changes)
+# ----------------------------------------------------------------------------
+add_key_note_ignored() {
+  local ignored=()
+  [ -n "$OPT_PORT" ] && ignored+=("--port")
+  [ -n "$OPT_LEVEL" ] && ignored+=("--level")
+  [ -n "$OPT_NEW_USER" ] && ignored+=("--new-user")
+  [ -n "$OPT_ROOT_LOGIN" ] && ignored+=("--root-login")
+  [ -n "$OPT_ALLOW_USERS" ] && ignored+=("--allow-users")
+  [ -n "$OPT_FIREWALL" ] && ignored+=("--firewall")
+  [ -n "$OPT_FAIL2BAN" ] && ignored+=("--fail2ban")
+  [ -n "$OPT_AUTOUPD" ] && ignored+=("--auto-updates")
+  [ -n "$OPT_SYSCTL" ] && ignored+=("--sysctl")
+  [ -n "$OPT_REBOOT" ] && ignored+=("--reboot")
+  [ "$SELF_TEST" = 1 ] && ignored+=("--self-test")
+  [ "$CONFIRM_TIMEOUT" != "$DEFAULT_CONFIRM_TIMEOUT" ] && ignored+=("--confirm-timeout")
+  [ ${#ignored[@]} -eq 0 ] && return 0
+  warn "Add-key mode appends public keys to authorized_keys. These options do not apply and were ignored: ${ignored[*]}"
+}
+
+# Warnings only: --add-key must not unlock accounts or rewrite sshd access rules.
+warn_account_key_login() {
+  local user="$1" shell pw allow deny pat ok_user=1
+  shell="$(user_field "$user" 7)"
+  case "$shell" in
+    */nologin|*/false|"")
+      warn "User '$user' has shell '${shell:-none}' and cannot open an interactive session." ;;
+  esac
+  pw="$(shadow_pw "$user")"
+  if [ "$(eff usepam)" != yes ] && [ -n "$pw" ] && [ "${pw:0:1}" = "!" ]; then
+    warn "Account '$user' is locked and sshd runs without PAM: key login is refused until the account is unlocked."
+  fi
+  allow="$(eff_all allowusers | tr '\n' ' ')"
+  if [ -n "$(trim "$allow")" ]; then
+    ok_user=0
+    for pat in $allow; do
+      # shellcheck disable=SC2053
+      if [[ "$user" == ${pat%%@*} ]]; then ok_user=1; break; fi
+    done
+  fi
+  deny="$(eff_all denyusers | tr '\n' ' ')"
+  for pat in $deny; do
+    # shellcheck disable=SC2053
+    if [[ "$user" == ${pat%%@*} ]]; then ok_user=0; fi
+  done
+  if [ "$ok_user" = 0 ]; then
+    warn "AllowUsers/DenyUsers does not permit '$user' to log in via SSH."
+    warn "  AllowUsers: ${allow:-<none>}   DenyUsers: ${deny:-<none>}"
+  fi
+  if [ -n "$(eff_all allowgroups | tr -d '[:space:]')" ]; then
+    warn "AllowGroups is set ($(eff_all allowgroups | tr '\n' ' ')); '$user' must belong to one of these groups."
+  fi
+}
+
+backup_authorized_keys() {
+  local file="$1" user="$2" safe base dest n=1
+  [ -f "$file" ] || return 0
+  safe="${user//[^A-Za-z0-9._-]/_}"
+  base="$STATE_DIR/authorized_keys-${safe}-$(date +%Y%m%d-%H%M%S)"
+  dest="$base"
+  while [ -e "$dest" ]; do n=$((n + 1)); dest="$base-$n"; done
+  cp -p "$file" "$dest"
+  chmod 600 "$dest"
+  ok "Backed up existing keys to $dest"
+}
+
+run_add_key() {
+  if [ -z "$TTY_FD" ] && [ "$ASSUME_YES" = 0 ] && [ ${#OPT_KEYS[@]} -eq 0 ] && [ ${#OPT_KEY_FILES[@]} -eq 0 ]; then
+    die "No terminal available for questions. Pass --key or --key-file, or run interactively (see --help)."
+  fi
+  add_key_note_ignored
+  select_target_user
+
+  local eff_ok=0 k ports first
+  if load_eff; then
+    eff_ok=1
+    warn_account_key_login "$TARGET_USER"
+  else
+    warn "Could not read the effective sshd configuration; AuthorizedKeysFile and account checks were skipped."
+  fi
+  collect_target_keys 1
+
+  section "Add SSH key"
+  say "  User: $TARGET_USER"
+  say "  File: $TARGET_KEY_FILE"
+  say "  Keys to append (${#TARGET_NEW_KEYS[@]}):"
+  for k in ${TARGET_NEW_KEYS[@]+"${TARGET_NEW_KEYS[@]}"}; do
+    if key_info "$k"; then say "    - $(describe_key)"; else say "    - $k"; fi
+  done
+  ports="$(trim "$(eff_all port | tr '\n' ' ')")"
+  [ -n "$ports" ] || ports="22"
+  first="${ports%% *}"
+
+  if [ "$DRY_RUN" = 1 ]; then
+    [ "$eff_ok" = 1 ] && check_authorized_keys_file warn
+    section "Dry run"
+    ok "No changes were made."
+    return 0
+  fi
+  [ "$eff_ok" = 1 ] && check_authorized_keys_file
+  say ""
+  ask_yn "Append ${#TARGET_NEW_KEYS[@]} key(s) to $TARGET_KEY_FILE?" y || die "Aborted. Nothing was changed."
+
+  backup_authorized_keys "$TARGET_KEY_FILE" "$TARGET_USER"
+  TARGET_KEY_FILE="$(ensure_ssh_dir "$TARGET_USER")"
+  append_keys "$TARGET_KEY_FILE" "$TARGET_USER" ${TARGET_NEW_KEYS[@]+"${TARGET_NEW_KEYS[@]}"}
+
+  section "Done"
+  ok "Added ${#TARGET_NEW_KEYS[@]} public key(s) for $TARGET_USER."
+  say "  File:    $TARGET_KEY_FILE"
+  say "  Port:    $ports"
+  say "  Connect: ssh -p $first $TARGET_USER@$SERVER_IP"
+  say "  Log:     $LOG_FILE"
+}
+
+# ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
 main() {
@@ -2187,6 +2321,7 @@ main() {
   case "$MODE" in
     audit) run_audit; exit 0 ;;
     restore) run_restore; exit 0 ;;
+    add-key) run_add_key; exit 0 ;;
   esac
 
   if [ -z "$TTY_FD" ] && [ "$ASSUME_YES" = 0 ]; then
