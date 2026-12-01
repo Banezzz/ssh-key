@@ -30,7 +30,7 @@ umask 077
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 export LC_ALL=C
 
-SCRIPT_VERSION="3.2.1"
+SCRIPT_VERSION="3.2.2"
 DEFAULT_PORT="54271"
 DEFAULT_CONFIRM_TIMEOUT=180
 SSH_SELFTEST_TIMEOUT=5
@@ -381,28 +381,47 @@ tui_add() { # tui_add KEY "english" "中文" ["desc en" "desc zh"]
   TUI_DZH+=("${5:-}")
 }
 
-# tui_read_key VAR -> UP DOWN LEFT RIGHT ENTER ESC or the typed character
+# tui_read_key VAR -> UP DOWN LEFT RIGHT ENTER ESC BACK or the typed character.
+# CSI sequences (arrows, Delete, Home, Ctrl+arrows) are consumed in full so the
+# leftover bytes cannot act as menu shortcuts.
 tui_read_key() {
-  local __var="$1" k="" a="" b=""
+  local __var="$1" k="" a="" b="" n=0 oc
   [ -n "$TTY_FD" ] || return 1
-  # Enter is the line delimiter, so read -n1 succeeds with an empty string
-  # instead of returning the newline. Treat that empty read as Enter.
+  # Enter is the line delimiter, so read -n1 succeeds with an empty string.
   IFS= read -rsn1 -u "$TTY_FD" k || return 1
   if [ -z "$k" ] || [ "$k" = $'\n' ] || [ "$k" = $'\r' ]; then
     k=ENTER
-  elif [ "$k" = $'\033' ]; then
-    IFS= read -rsn1 -t 0.2 -u "$TTY_FD" a || a=""
-    if [ "$a" = "[" ] || [ "$a" = "O" ]; then
+  elif [ "$k" = $'\177' ] || [ "$k" = $'\b' ]; then
+    k=BACK
+  elif [ "$k" = $'\033' ] || [ "$k" = $'\233' ]; then
+    if [ "$k" = $'\233' ]; then a="["
+    else IFS= read -rsn1 -t 0.2 -u "$TTY_FD" a || a=""; fi
+    if [ "$a" = "[" ]; then
+      b=""
+      while IFS= read -rsn1 -t 0.2 -u "$TTY_FD" a; do
+        [ -n "$a" ] || break
+        b="$b$a"
+        n=$((n + 1))
+        oc=$(printf '%d' "'$a" 2>/dev/null || echo 0)
+        # CSI final byte is 0x40-0x7E. Stop there so the rest of the key is not leaked.
+        if [ "$oc" -ge 64 ] && [ "$oc" -le 126 ]; then break; fi
+        [ "$n" -lt 16 ] || break
+      done
+      case "$b" in
+        *A) k=UP ;;
+        *B) k=DOWN ;;
+        *C) k=RIGHT ;;
+        *D) k=LEFT ;;
+        *) k=NONE ;;
+      esac
+    elif [ "$a" = "O" ]; then
       IFS= read -rsn1 -t 0.2 -u "$TTY_FD" b || b=""
       case "$b" in
-        A) k=UP ;;
-        B) k=DOWN ;;
-        C) k=RIGHT ;;
-        D) k=LEFT ;;
-        *) k=ESC ;;
+        A) k=UP ;; B) k=DOWN ;; C) k=RIGHT ;; D) k=LEFT ;; *) k=NONE ;;
       esac
     else
-      k=ESC
+      # No follower: the user pressed Escape. Any other follower is Alt+key.
+      if [ -z "$a" ]; then k=ESC; else k=NONE; fi
     fi
   fi
   printf -v "$__var" '%s' "$k"
@@ -452,7 +471,7 @@ tui_choose() {
       ENTER)
         printf -v "$__out" '%s' "${TUI_KEYS[$TUI_AT]}"
         return 0 ;;
-      ESC|q|Q) return 1 ;;
+      ESC|BACK|q|Q) return 1 ;;
       *)
         for (( j = 0; j < n; j++ )); do
           if [ "$key" = "${TUI_KEYS[$j]}" ]; then
@@ -1151,7 +1170,9 @@ short_type() {
   esac
 }
 
-describe_key() { printf '%s %s%s %s' "$(short_type)" "${KI_BITS:+$KI_BITS-bit }" "${KI_FP:-}" "${KI_COMMENT:-}"; }
+# Drop control characters so a key comment cannot redraw or hide the terminal.
+disp() { printf '%s' "$1" | tr -d '\000-\037\177'; }
+describe_key() { printf '%s %s%s %s' "$(short_type)" "${KI_BITS:+$KI_BITS-bit }" "${KI_FP:-}" "$(disp "${KI_COMMENT:-}")"; }
 
 # Report keys in an authorized_keys file (read-only). Sets TARGET_EXISTING_KEYS.
 inspect_authorized_keys() {
@@ -2973,9 +2994,9 @@ show_keys() { # show_keys USER
       key_is_weak && marks="$marks $C_Y$(L "[weak]" "[较弱]")$C_0"
       [ -n "$SESSION_FP" ] && [ "$KI_FP" = "$SESSION_FP" ] && marks="$marks $C_G$(L "[this session]" "[当前会话]")$C_0"
       case "$l" in "$KI_TYPE"*) ;; *) marks="$marks $C_M$(L "[options]" "[带选项]")$C_0" ;; esac
-      card_line "$C_C$C_BOLD$(pad "$idx" 3)$C_0 $(pad "$(short_type)" 10) $(pad "${KI_BITS:-?}" 5) $C_DIM${KI_FP:-}$C_0  ${KI_COMMENT:-}$marks"
+      card_line "$C_C$C_BOLD$(pad "$idx" 3)$C_0 $(pad "$(short_type)" 10) $(pad "${KI_BITS:-?}" 5) $C_DIM${KI_FP:-}$C_0  $(disp "${KI_COMMENT:-}")$marks"
     else
-      card_line "$C_C$C_BOLD$(pad "$idx" 3)$C_0 $C_R$(L "invalid line" "无效行")$C_0  ${l:0:50}"
+      card_line "$C_C$C_BOLD$(pad "$idx" 3)$C_0 $C_R$(L "invalid line" "无效行")$C_0  $(disp "${l:0:50}")"
     fi
   done <"$file"
   card_close "$(L "$idx entr(ies)" "共 $idx 条")"
@@ -3570,7 +3591,6 @@ status_panel() {
   load_eff || true
   refresh_cur_ports
   detect_firewall
-  audit_collect
   pw="$(eff passwordauthentication)"
   case "$(eff permitrootlogin)" in
     no) rl="$C_G$(L disabled 禁止)$C_0" ;;
@@ -3688,10 +3708,11 @@ main_menu() {
       RIGHT|DOWN) at=$(( (at + 1) % n )); hint=0 ;;
       ENTER)
         if [ "$at" = 0 ]; then hint=1
-        else hint=0; home_open "$at"; fi ;;
+        else hint=0; home_open "$at"; audit_collect || true; fi ;;
       l|L) tui_toggle_lang; audit_collect || true; hint=0 ;;
       r|R) audit_collect || true; hint=0 ;;
       q|Q|ESC) return 0 ;;
+      BACK) hint=0 ;;
       [1-9])
         if [ "$key" -ge 1 ] && [ "$key" -le "$n" ]; then at=$(( key - 1 )); fi
         hint=0 ;;
