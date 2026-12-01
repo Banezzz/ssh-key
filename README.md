@@ -31,6 +31,24 @@ curl -fsSL https://raw.githubusercontent.com/Banezzz/ssh-key/main/main.sh | sudo
 
 确认计划之前**不会修改任何文件**；`--dry-run` 会走完全部问题并打印将写入的配置后退出。
 
+## 只添加公钥
+
+`--add-key` 只把**新的**公钥追加到用户的 `~/.ssh/authorized_keys`。不改 SSH 端口、sshd 配置、防火墙、fail2ban、自动更新或 sysctl，也不创建用户、不解锁账号。
+
+```bash
+sudo bash main.sh --add-key                                   # 交互：选择用户并粘贴公钥
+sudo bash main.sh --add-key -u deploy -k "ssh-ed25519 AAAA... laptop"
+sudo bash main.sh --add-key -u deploy -k gh:your-github-name --yes
+sudo bash main.sh --add-key -u deploy --key-file ./id_ed25519.pub --dry-run
+```
+
+- 支持与加固模式相同的公钥来源：粘贴、`-k` / `--key`（可重复，`gh:<GitHub用户名>` 会导入）、`--key-file`。
+- 校验公钥：拒绝 DSA 与小于 2048 位的 RSA；已存在的密钥会跳过。没有任何新密钥时直接退出，不改文件。
+- `--yes` 必须同时提供 `-k` 或 `--key-file`。`--dry-run` 只打印将追加的密钥。
+- 若 `authorized_keys` 已存在，写入前复制到 `/var/lib/ssh-hardening/authorized_keys-<用户>-<时间>`。
+- 需要时创建 `~/.ssh`（700）和 `authorized_keys`（600）。`~/.ssh` 或该文件是符号链接时拒绝修改。
+- 会检查 `AuthorizedKeysFile`、登录 shell、`AllowUsers`/`DenyUsers` 是否会让这把密钥无法登录，只给出警告（不匹配时在真正写入前询问）。
+
 ## 加固等级
 
 | 等级 | 内容 |
@@ -79,6 +97,7 @@ curl -fsSL https://raw.githubusercontent.com/Banezzz/ssh-key/main/main.sh | sudo
       --audit              只读安全体检（不修改任何内容）
       --dry-run            回答所有问题并显示计划与生成的配置，不修改任何内容
       --restore [DIR]      从最近一次（或指定）备份恢复 SSH 配置
+      --add-key            只追加新公钥到 authorized_keys（不改端口、sshd 或其它加固项）
 
 SSH
   -p, --port N             SSH 端口（默认 54271；22 或 1024–65535）
