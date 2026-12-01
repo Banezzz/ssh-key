@@ -30,7 +30,7 @@ umask 077
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 export LC_ALL=C
 
-SCRIPT_VERSION="3.2.0"
+SCRIPT_VERSION="3.2.1"
 DEFAULT_PORT="54271"
 DEFAULT_CONFIRM_TIMEOUT=180
 SSH_SELFTEST_TIMEOUT=5
@@ -385,8 +385,12 @@ tui_add() { # tui_add KEY "english" "中文" ["desc en" "desc zh"]
 tui_read_key() {
   local __var="$1" k="" a="" b=""
   [ -n "$TTY_FD" ] || return 1
+  # Enter is the line delimiter, so read -n1 succeeds with an empty string
+  # instead of returning the newline. Treat that empty read as Enter.
   IFS= read -rsn1 -u "$TTY_FD" k || return 1
-  if [ "$k" = $'\033' ]; then
+  if [ -z "$k" ] || [ "$k" = $'\n' ] || [ "$k" = $'\r' ]; then
+    k=ENTER
+  elif [ "$k" = $'\033' ]; then
     IFS= read -rsn1 -t 0.2 -u "$TTY_FD" a || a=""
     if [ "$a" = "[" ] || [ "$a" = "O" ]; then
       IFS= read -rsn1 -t 0.2 -u "$TTY_FD" b || b=""
@@ -400,8 +404,6 @@ tui_read_key() {
     else
       k=ESC
     fi
-  elif [ "$k" = $'\n' ] || [ "$k" = $'\r' ]; then
-    k=ENTER
   fi
   printf -v "$__var" '%s' "$k"
 }
@@ -3662,7 +3664,7 @@ home_open() {
 }
 
 main_menu() {
-  local at=0 key="" n=${#HOME_EN[@]} lang
+  local at=0 key="" n=${#HOME_EN[@]} lang hint=0
   audit_collect || true
   while true; do
     clear_screen
@@ -3676,17 +3678,23 @@ main_menu() {
     printf '\n  %s%s%s\n' "$C_BOLD" "$(L "${HOME_EN[$at]}" "${HOME_ZH[$at]}")" "$C_0" >&2
     printf '  %s%s%s\n\n' "$C_DIM" "$(L "${HOME_DEN[$at]}" "${HOME_DZH[$at]}")" "$C_0" >&2
     if [ "$at" = 0 ]; then status_panel; fi
+    if [ "$hint" = 1 ]; then
+      printf '  %s%s%s\n' "$C_Y" "$(L "Overview stays here. Move left or right to an action, then press Enter." "总览停在这里。左右移到要做的事，再按回车进入。")" "$C_0" >&2
+    fi
     printf '\n  %s%s%s\n' "$C_DIM" "$(L "Left/Right move    Enter open    L language    R refresh    Q quit" "左右移动    回车进入    L 语言    R 刷新    Q 退出")" "$C_0" >&2
     tui_read_key key || return 0
     case "$key" in
-      LEFT|UP) at=$(( (at + n - 1) % n )) ;;
-      RIGHT|DOWN) at=$(( (at + 1) % n )) ;;
-      ENTER) home_open "$at" ;;
-      l|L) tui_toggle_lang; audit_collect || true ;;
-      r|R) audit_collect || true ;;
+      LEFT|UP) at=$(( (at + n - 1) % n )); hint=0 ;;
+      RIGHT|DOWN) at=$(( (at + 1) % n )); hint=0 ;;
+      ENTER)
+        if [ "$at" = 0 ]; then hint=1
+        else hint=0; home_open "$at"; fi ;;
+      l|L) tui_toggle_lang; audit_collect || true; hint=0 ;;
+      r|R) audit_collect || true; hint=0 ;;
       q|Q|ESC) return 0 ;;
       [1-9])
-        if [ "$key" -ge 1 ] && [ "$key" -le "$n" ]; then at=$(( key - 1 )); fi ;;
+        if [ "$key" -ge 1 ] && [ "$key" -le "$n" ]; then at=$(( key - 1 )); fi
+        hint=0 ;;
     esac
   done
 }
