@@ -222,7 +222,7 @@ clear_screen() { if [ -t 2 ]; then printf '\033[H\033[2J' >&2; fi; }
 pause() {
   [ -n "$TTY_FD" ] && [ "$ASSUME_YES" = 0 ] || return 0
   local _x
-  printf '\n  %s%s%s' "$C_DIM" "$(L "Press Enter to return to the menu..." "按回车键返回菜单...")" "$C_0" >&2
+  printf '\n  %s%s%s' "$C_DIM" "$(L "Press Enter to continue..." "按回车键继续...")" "$C_0" >&2
   read_tty _x "" || true
 }
 
@@ -324,23 +324,22 @@ ask() {
 }
 
 # ask_yn "Question" y|n   -> 0 = yes
+# Interactive sessions use the same chooser as the option bar.
 ask_yn() {
-  local q="$1" d="$2" a hint
-  if [ "$d" = y ]; then hint="Y/n"; else hint="y/N"; fi
+  local q="$1" d="$2" a hint c="" start=0
   if [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
     [ "$d" = y ]
     return
   fi
-  while true; do
-    read_tty a "$(prompt_fmt "$q" "$hint")" || a=""
-    a="$(lower "$(trim "$a")")"
-    _log "ASK   $q -> ${a:-$d}"
-    case "${a:-$d}" in
-      y|yes|是) return 0 ;;
-      n|no|否)  return 1 ;;
-      *) say "  $(L "Please answer y or n." "请输入 y 或 n。")" ;;
-    esac
-  done
+  tui_reset
+  TUI_TITLE_EN="$q"
+  TUI_TITLE_ZH="$q"
+  tui_add y "Yes" "是" "Confirm this choice." "确认这项选择。"
+  tui_add n "No" "否" "Leave this unchanged." "保持现状，不做这项修改。"
+  [ "$d" = n ] && start=1
+  tui_choose c "$start" || { _log "ASK   $q -> cancel"; return 1; }
+  _log "ASK   $q -> $c"
+  [ "$c" = y ]
 }
 
 # menu_item KEY "english" "中文" ["description"]
@@ -358,6 +357,8 @@ menu_item() {
 TUI_KEYS=() TUI_EN=() TUI_ZH=() TUI_DEN=() TUI_DZH=()
 TUI_TITLE_EN="" TUI_TITLE_ZH="" TUI_HEADER_FN="" TUI_HEADER_ARG=""
 TUI_AT=0
+TUI_PICKED=()
+TUI_ON=()
 
 tui_cols() {
   local c=""
@@ -371,6 +372,7 @@ tui_reset() {
   TUI_KEYS=(); TUI_EN=(); TUI_ZH=(); TUI_DEN=(); TUI_DZH=()
   TUI_TITLE_EN=""; TUI_TITLE_ZH=""
   TUI_HEADER_FN=""; TUI_HEADER_ARG=""
+  TUI_PICKED=(); TUI_ON=()
 }
 
 tui_add() { # tui_add KEY "english" "中文" ["desc en" "desc zh"]
@@ -391,6 +393,8 @@ tui_read_key() {
   IFS= read -rsn1 -u "$TTY_FD" k || return 1
   if [ -z "$k" ] || [ "$k" = $'\n' ] || [ "$k" = $'\r' ]; then
     k=ENTER
+  elif [ "$k" = " " ]; then
+    k=SPACE
   elif [ "$k" = $'\177' ] || [ "$k" = $'\b' ]; then
     k=BACK
   elif [ "$k" = $'\033' ] || [ "$k" = $'\233' ]; then
@@ -428,10 +432,18 @@ tui_read_key() {
 }
 
 tui_footer() {
-  printf '\n  %s%s%s\n' "$C_DIM" "$(L "Up/Down move    Enter select    Q back" "上下移动    回车选择    Q 返回")" "$C_0" >&2
+  printf '\n  %s%s%s\n' "$C_DIM" "$(L "Up/Down move    Enter select    L language    Q back" "上下移动    回车选择    L 语言    Q 返回")" "$C_0" >&2
 }
 
-# tui_choose VAR -> 0 and the chosen key, 1 if cancelled
+tui_index_of() { # tui_index_of KEY -> prints the row, or 0
+  local i
+  for i in "${!TUI_KEYS[@]}"; do
+    if [ "${TUI_KEYS[$i]}" = "$1" ]; then printf '%s' "$i"; return 0; fi
+  done
+  printf '0'
+}
+
+# tui_choose VAR [START] -> 0 and the chosen key, 1 if cancelled
 tui_choose() {
   local __out="$1" n j=0 key="" label desc
   n=${#TUI_KEYS[@]}
@@ -440,7 +452,7 @@ tui_choose() {
     printf -v "$__out" '%s' "${TUI_KEYS[0]}"
     return 0
   fi
-  TUI_AT=0
+  TUI_AT="${2:-0}"
   while true; do
     clear_screen
     if [ -n "$TUI_HEADER_FN" ]; then "$TUI_HEADER_FN" ${TUI_HEADER_ARG:+"$TUI_HEADER_ARG"}; fi
@@ -471,14 +483,91 @@ tui_choose() {
       ENTER)
         printf -v "$__out" '%s' "${TUI_KEYS[$TUI_AT]}"
         return 0 ;;
+      l|L) tui_toggle_lang ;;
       ESC|BACK|q|Q) return 1 ;;
       *)
         for (( j = 0; j < n; j++ )); do
           if [ "$key" = "${TUI_KEYS[$j]}" ]; then
             printf -v "$__out" '%s' "$key"
+            TUI_AT="$j"
             return 0
           fi
         done ;;
+    esac
+  done
+}
+
+# tui_yn "english" "中文" y|n [back]
+# 0 = yes, 1 = no, 2 = back/cancel when the optional back row is enabled
+tui_yn() {
+  local c="" start=0
+  if [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
+    [ "$3" = y ] && return 0
+    return 1
+  fi
+  tui_reset
+  TUI_TITLE_EN="$1"
+  TUI_TITLE_ZH="$2"
+  tui_add y "Yes" "是" "Confirm this choice." "确认这项选择。"
+  tui_add n "No" "否" "Skip this change." "跳过这项修改。"
+  [ "${4:-0}" = 1 ] && tui_add back "Back" "返回" "Return to the previous step." "回到上一步。"
+  [ "$3" = n ] && start=1
+  tui_choose c "$start" || { [ "${4:-0}" = 1 ] && return 2; return 1; }
+  case "$c" in
+    y) return 0 ;;
+    back) return 2 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Multi-select. Space toggles the highlighted row. Enter confirms.
+# Selected keys are stored in TUI_PICKED.
+tui_pick_many() {
+  local n j=0 key="" label desc mark
+  n=${#TUI_KEYS[@]}
+  [ "$n" -gt 0 ] || return 1
+  TUI_AT=0
+  TUI_PICKED=()
+  TUI_ON=()
+  for (( j = 0; j < n; j++ )); do TUI_ON+=(0); done
+  while true; do
+    clear_screen
+    if [ -n "$TUI_HEADER_FN" ]; then "$TUI_HEADER_FN" ${TUI_HEADER_ARG:+"$TUI_HEADER_ARG"}; fi
+    printf '\n  %s%s%s\n' "$C_BOLD" "$(L "$TUI_TITLE_EN" "$TUI_TITLE_ZH")" "$C_0" >&2
+    printf '  %s%s%s\n' "$C_DIM" "$(rep "$B_H" 36)" "$C_0" >&2
+    for (( j = 0; j < n; j++ )); do
+      label="$(L "${TUI_EN[$j]}" "${TUI_ZH[$j]}")"
+      if [ "${TUI_ON[$j]}" = 1 ]; then mark="[x]"; else mark="[ ]"; fi
+      if [ "$j" = "$TUI_AT" ]; then
+        if [ "$COLOR" = 1 ]; then
+          printf '  \033[44;97m %s %s \033[0m\n' "$mark" "$label" >&2
+        else
+          printf '  > %s %s\n' "$mark" "$label" >&2
+        fi
+      else
+        printf '    %s %s%s%s\n' "$mark" "$C_DIM" "$label" "$C_0" >&2
+      fi
+    done
+    desc="$(L "${TUI_DEN[$TUI_AT]}" "${TUI_DZH[$TUI_AT]}")"
+    if [ -n "$desc" ]; then
+      printf '\n  %s%s%s\n' "$C_DIM" "$desc" "$C_0" >&2
+    fi
+    printf '\n  %s%s%s\n' "$C_DIM" "$(L "Up/Down move    Space toggle    Enter confirm    Q back" "上下移动    空格勾选    回车确认    Q 返回")" "$C_0" >&2
+    tui_read_key key || return 1
+    case "$key" in
+      UP|LEFT) TUI_AT=$(( (TUI_AT + n - 1) % n )) ;;
+      DOWN|RIGHT) TUI_AT=$(( (TUI_AT + 1) % n )) ;;
+      SPACE)
+        if [ "${TUI_ON[$TUI_AT]}" = 1 ]; then TUI_ON[$TUI_AT]=0; else TUI_ON[$TUI_AT]=1; fi ;;
+      ENTER)
+        TUI_PICKED=()
+        for (( j = 0; j < n; j++ )); do
+          [ "${TUI_ON[$j]}" = 1 ] && TUI_PICKED+=("${TUI_KEYS[$j]}")
+        done
+        [ ${#TUI_PICKED[@]} -gt 0 ] || continue
+        return 0 ;;
+      l|L) tui_toggle_lang ;;
+      ESC|BACK|q|Q) return 1 ;;
     esac
   done
 }
