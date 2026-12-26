@@ -30,7 +30,7 @@ umask 077
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 export LC_ALL=C
 
-SCRIPT_VERSION="3.2.2"
+SCRIPT_VERSION="3.3.0"
 DEFAULT_PORT="54271"
 DEFAULT_CONFIRM_TIMEOUT=180
 SSH_SELFTEST_TIMEOUT=5
@@ -342,14 +342,6 @@ ask_yn() {
   [ "$c" = y ]
 }
 
-# menu_item KEY "english" "中文" ["description"]
-menu_item() {
-  local key="$1" label desc=""
-  label="$(L "$2" "$3")"
-  [ $# -ge 4 ] && desc="$4"
-  printf '   %s%2s%s  %s %s%s%s\n' "$C_C$C_BOLD" "$key" "$C_0" "$(pad "$label" 20)" "$C_DIM" "$desc" "$C_0" >&2
-}
-
 # ----------------------------------------------------------------------------
 # Full-screen chooser. Arrow keys move; Enter confirms; Q / Esc cancels.
 # The screen explains the highlighted row before anything is asked.
@@ -627,7 +619,8 @@ ssh-hardening v$SCRIPT_VERSION — VPS / 独立服务器 SSH 安全加固工具
 
 用法：sudo bash main.sh [选项] [端口] [sshd_config]
       不带参数时进入全屏选项栏：左右方向键切换，回车进入。
-      打开后先看总览，确认之前不会修改系统。按 L 切换中英文。
+      打开后先看总览，确认之前不会修改系统。总览上回车打开体检。
+      按 L 切换中英文，1-9 跳到对应项。
 
 功能模式
       --wizard             直接进入一键加固向导
@@ -676,8 +669,8 @@ ssh-hardening v$SCRIPT_VERSION — SSH & baseline security toolkit for VPS / ded
 
 Usage: sudo bash main.sh [options] [port] [sshd_config]
        With no arguments a full-screen option bar opens. Left/Right move,
-       Enter opens the highlighted action. The overview is read-only.
-       Press L to switch between English and Chinese.
+       Enter opens the highlighted action. Enter on Overview opens the check.
+       Press L to switch language, or 1-9 to jump to an item.
 
 Tools
       --wizard             Go straight to the hardening wizard
@@ -1537,8 +1530,9 @@ plan_new_user() {
       hint "A non-root sudo user is recommended: root SSH login can then be disabled entirely." \
            "建议创建一个非 root 的 sudo 用户，这样可以完全禁止 root 通过 SSH 登录。"
     fi
-    tui_yn "Create a new sudo user for SSH login?" "创建一个新的 sudo 用户用于 SSH 登录？" "$def_create" 1
-    case $? in
+    local yn=0
+    tui_yn "Create a new sudo user for SSH login?" "创建一个新的 sudo 用户用于 SSH 登录？" "$def_create" 1 || yn=$?
+    case "$yn" in
       0) ;;
       2) return 2 ;;
       *) return 0 ;;
@@ -1916,8 +1910,9 @@ decide_root_login() {
         fi
         warn "Strict disables root SSH login and no SSH user with sudo rights was found." "严格等级会禁止 root 登录，但没有找到具有 sudo 权限的 SSH 用户。"
         hint "You would need 'su' with the root password to administer the server." "之后需要用 root 密码执行 su 才能管理服务器。"
-        tui_yn "Continue anyway?" "仍然继续？" n 1
-        case $? in
+        local yn=0
+        tui_yn "Continue anyway?" "仍然继续？" n 1 || yn=$?
+        case "$yn" in
           0) ;;
           2) return 2 ;;
           *) die "Aborted." "已中止。" ;;
@@ -1978,8 +1973,9 @@ decide_allow_users() {
   if [ "$OPT_ALLOW_USERS" != 1 ]; then
     hint "AllowUsers restricts SSH logins to an explicit list: $list" "AllowUsers 白名单：只允许这些用户通过 SSH 登录：$list"
     [ -n "$others" ] && warn "These users also have keys and would LOSE SSH access:$others" "以下用户也有公钥，启用后将无法再通过 SSH 登录：$others"
-    tui_yn "Enable AllowUsers? Only this list could log in: $list" "启用 AllowUsers 白名单？启用后只有这些用户能登录：$list" "$def" 1
-    case $? in
+    local yn=0
+    tui_yn "Enable AllowUsers? Only this list could log in: $list" "启用 AllowUsers 白名单？启用后只有这些用户能登录：$list" "$def" 1 || yn=$?
+    case "$yn" in
       0) ;;
       2) return 2 ;;
       *) return 0 ;;
@@ -1994,8 +1990,9 @@ decide_allow_users() {
 }
 
 wizard_ask() { # wizard_ask "en" "zh" y|n -> sets WIZARD_YES, returns 2 on back
-  tui_yn "$1" "$2" "$3" 1
-  case $? in
+  local yn=0
+  tui_yn "$1" "$2" "$3" 1 || yn=$?
+  case "$yn" in
     0) WIZARD_YES=1; return 0 ;;
     2) return 2 ;;
     *) WIZARD_YES=0; return 0 ;;
@@ -3405,7 +3402,7 @@ keys_menu() {
   local user
   section "SSH public keys" "SSH 公钥管理"
   detect_session_fp
-  pick_user user "$(L "User (number or name)" "选择用户（序号或用户名）")" || return 0
+  pick_user user || return 0
   keys_user_menu "$user"
 }
 
