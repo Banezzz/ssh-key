@@ -3282,16 +3282,34 @@ backup_key_file() { # backup_key_file USER FILE
 }
 
 keys_delete() { # keys_delete USER
-  local user="$1" home file sel nums=() i lines="" n remain
+  local user="$1" home file nums=() i lines="" n remain l label
   home="$(user_field "$user" 6)"
   file="$home/.ssh/authorized_keys"
+  show_keys "$user"
   [ ${#KEYLIST_LINES[@]} -gt 0 ] || { info "No keys to delete." "没有可删除的公钥。"; return 0; }
-  ask sel "$(L "Number(s) to delete (e.g. 2 or 1,3)" "要删除的序号（如 2 或 1,3）")" ""
-  [ -n "$sel" ] || return 0
-  for i in ${sel//,/ }; do
-    [[ "$i" =~ ^[0-9]+$ ]] && [ "$i" -ge 1 ] && [ "$i" -le ${#KEYLIST_LINES[@]} ] || { warn "Invalid number: $i" "无效序号：$i"; return 1; }
+  tui_reset
+  TUI_TITLE_EN="Choose keys to delete"
+  TUI_TITLE_ZH="选择要删除的公钥"
+  TUI_HEADER_FN=show_keys
+  TUI_HEADER_ARG="$user"
+  i=0
+  while IFS= read -r l || [ -n "$l" ]; do
+    l="$(trim "$l")"
+    case "$l" in ""|\#*) continue ;; esac
+    i=$((i + 1))
+    if key_info "$l"; then
+      label="$(short_type) ${KI_BITS:-?} $(disp "${KI_COMMENT:-}")"
+    else
+      label="$(L "invalid line" "无效行") $(disp "${l:0:40}")"
+    fi
+    tui_add "$i" "$label" "$label" "Space marks this key. Enter deletes the marked keys." "空格勾选这把公钥。回车删除已勾选的公钥。"
+  done <"$file"
+  tui_pick_many || return 0
+  for i in "${TUI_PICKED[@]}"; do
+    [[ "$i" =~ ^[0-9]+$ ]] && [ "$i" -ge 1 ] && [ "$i" -le ${#KEYLIST_LINES[@]} ] || continue
     nums+=("${KEYLIST_LINES[$((i - 1))]}")
   done
+  [ ${#nums[@]} -gt 0 ] || return 0
   lines=" ${nums[*]} "
   # Safety: count usable keys that would remain
   remain=0
