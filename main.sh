@@ -2760,7 +2760,7 @@ final_report() {
   card_kv "$(L "Connect" "连接命令")" "$C_BOLD ssh -p $PORT $(login_user)@$SERVER_IP $C_0"
   card_kv "$(L "Restore" "恢复")" "sudo sh $BACKUP_DIR/restore.sh"
   card_kv "$(L "Log" "日志")" "$LOG_FILE"
-  card_close "$(L "Re-run this script any time for the menu: security score, keys, logins, alerts..." "随时重新运行本脚本即可进入菜单：安全评分、公钥、登录记录、登录提醒……")"
+  card_close "$(L "Re-run this script any time for the option bar: score, keys, logins, alerts..." "随时重新运行本脚本即可打开选项栏：安全评分、公钥、登录记录、登录提醒……")"
   if [ "$CONFIRMED_LOGIN" != 1 ]; then
     warn "Do NOT close this session until a new login on port $PORT has worked." "在确认新端口 $PORT 能登录之前，不要关闭当前会话。"
   fi
@@ -2896,11 +2896,11 @@ sysval() { cat "/proc/sys/${1//.//}" 2>/dev/null || true; }
 audit_collect() {
   AUD_CAT=() AUD_ST=() AUD_W=() AUD_MSG=() AUD_FIX=()
   local fixw fixf fixk fixu fixn v p weak
-  fixw="$(L "option bar: Harden" "选项栏：加固")"
-  fixk="$(L "option bar: Keys" "选项栏：公钥")"
-  fixu="$(L "option bar: Users" "选项栏：用户")"
-  fixf="$(L "option bar: Jail" "选项栏：封禁")"
-  fixn="$(L "option bar: Alerts" "选项栏：提醒")"
+  fixw="$(L "Open Harden on the option bar" "在选项栏打开「加固」")"
+  fixk="$(L "Open Keys on the option bar" "在选项栏打开「公钥」")"
+  fixu="$(L "Open Users on the option bar" "在选项栏打开「用户」")"
+  fixf="$(L "Open Bans on the option bar" "在选项栏打开「封禁」")"
+  fixn="$(L "Open Alerts on the option bar" "在选项栏打开「提醒」")"
 
   if ! sshd_test; then chk ssh FAIL 10 "$(L "sshd configuration test fails" "sshd 配置检查未通过"): $SSHD_TEST_OUT"; fi
   load_eff || true
@@ -3047,6 +3047,27 @@ run_audit() {
     for fx in $fixes; do [ -n "$fx" ] && card_line "$C_C$G_ARROW$C_0 $fx"; done
     card_close
   fi
+}
+
+audit_followup() {
+  local c=""
+  pause
+  [ -n "$TTY_FD" ] && [ "$ASSUME_YES" = 0 ] || return 0
+  tui_reset
+  TUI_TITLE_EN="Open a fix"
+  TUI_TITLE_ZH="去处理一项"
+  tui_add harden "Harden SSH" "加固 SSH" "Opens the hardening wizard." "打开加固向导。"
+  tui_add keys "Manage keys" "管理公钥" "Add or remove public keys." "添加或删除公钥。"
+  tui_add bans "Open bans" "打开封禁" "Install fail2ban or manage banned addresses." "安装 fail2ban，或管理已封禁地址。"
+  tui_add alerts "Login alerts" "登录提醒" "Send a message on each SSH login." "每次 SSH 登录时推送消息。"
+  tui_add back "Back" "返回" "Return to the option bar." "返回选项栏。"
+  tui_choose c || return 0
+  case "$c" in
+    harden) home_open 1 ;;
+    keys) home_open 3 ;;
+    bans) home_open 5 ;;
+    alerts) home_open 7 ;;
+  esac
 }
 
 # ----------------------------------------------------------------------------
@@ -3389,7 +3410,7 @@ logins_report() {
   else
     card_line "$C_DIM$(L "(none)" "（无）")$C_0"
   fi
-  if [ "$total" -gt 0 ] && ! f2b_active; then card_close "$(L "Tip: open Jail on the option bar to ban these sources automatically" "提示：在选项栏打开「封禁」，可自动封禁这些来源")"
+  if [ "$total" -gt 0 ] && ! f2b_active; then card_close "$(L "Tip: open Bans on the option bar to ban these sources automatically" "提示：在选项栏打开「封禁」，可自动封禁这些来源")"
   else card_close; fi
 
   if have who; then
@@ -3711,10 +3732,37 @@ status_panel() {
   kv "$(L "Score" "安全评分")" "$(bar "$SCORE" 20) $C_BOLD$SCORE$C_0/100 $C_BOLD$SCORE_GRADE$C_0 $C_DIM($(grade_text))$C_0"
 }
 
-HOME_EN=(Overview Harden Check Keys Users Jail Logins Alerts Backup)
+status_line() {
+  local pw
+  pw="$(eff passwordauthentication)"
+  printf '  %s%s%s  %s %s%s%s  ·  %s %s  ·  %s/100 %s\n' \
+    "$C_DIM" "$(L "Now" "现状")" "$C_0" \
+    "$(L port 端口)" "$C_BOLD" "$CUR_PORTS" "$C_0" \
+    "$(L "password" "密码")" "$( [ "$pw" = no ] && L off 关闭 || L ON 开启 )" \
+    "$SCORE" "$SCORE_GRADE" >&2
+}
+
+overview_issues() {
+  local i n=0
+  for i in "${!AUD_ST[@]}"; do
+    case "${AUD_ST[i]}" in
+      FAIL|WARN)
+        [ "$n" -eq 0 ] && printf '\n  %s%s%s\n' "$C_BOLD" "$(L "Needs attention" "需要留意")" "$C_0" >&2
+        printf '    %s %s\n' "$(badge "${AUD_ST[i]}")" "${AUD_MSG[i]}" >&2
+        n=$((n + 1))
+        [ "$n" -ge 5 ] && break ;;
+    esac
+  done
+  if [ "$n" -gt 0 ]; then
+    printf '  %s%s%s\n' "$C_DIM" "$(L "Enter opens the full check." "按回车查看完整体检。")" "$C_0" >&2
+  fi
+}
+
+HOME_LAYOUT=row
+HOME_EN=(Overview Harden Check Keys Users Bans Logins Alerts Backup)
 HOME_ZH=(总览 加固 体检 公钥 用户 封禁 登录 提醒 备份)
 HOME_DEN=(
-  "This page only shows the current state. Moving along the bar does not change the server. A change happens only after you open an action and confirm it."
+  "This page shows the current state and the items that need attention. Enter opens the full check. Moving along the bar does not change the server."
   "Six steps: port, user and keys, level, root login, extra protection, then a plan. Nothing is written until you accept the plan. A failed step rolls SSH back."
   "Scores SSH, keys, the firewall, fail2ban, updates and sysctl. Read-only: it prints what to fix and does not change the server."
   "List each account's public keys, mark the key this session is using, add one, or delete one. Deleting backs the file up first."
@@ -3725,7 +3773,7 @@ HOME_DEN=(
   "List wizard backups and restore one, or delete old copies. The original pre-hardening backup is always kept."
 )
 HOME_DZH=(
-  "这里只展示这台机器的现状。在选项栏上移动不会改任何配置。进入某一项并确认之后才会修改系统。"
+  "这里展示现状和需要留意的项目。按回车打开完整体检。在选项栏上移动不会改任何配置。"
   "六步：端口、登录用户与公钥、等级、root 登录、附加防护，然后给出完整计划。接受计划之前不会写入。任一步失败都会回滚 SSH 配置。"
   "根据 SSH、公钥、防火墙、fail2ban、自动更新和内核参数打分。只给出建议，不修改服务器。"
   "按账户列出公钥，标出当前会话正在使用的那一把，可以追加或删除。删除前会先备份。"
@@ -3742,15 +3790,31 @@ tui_toggle_lang() {
   echo "$UI_LANG" >"$STATE_DIR/lang"
 }
 
+home_item() { # home_item INDEX SELECTED
+  local label
+  label="$(L "${HOME_EN[$1]}" "${HOME_ZH[$1]}")"
+  if [ "$1" = "$2" ]; then
+    if [ "$COLOR" = 1 ]; then printf '\033[44;97m %s \033[0m' "$label" >&2
+    else printf '[%s]' "$label" >&2; fi
+  else
+    printf '%s%s%s' "$C_DIM" "$label" "$C_0" >&2
+  fi
+}
+
 home_bar() {
-  local at="$1" i label cols total=0 vertical=0
+  local at="$1" i label cols total=0 row=0 w
   cols="$(tui_cols)"
+  HOME_LAYOUT=row
   for i in "${!HOME_EN[@]}"; do
     label="$(L "${HOME_EN[$i]}" "${HOME_ZH[$i]}")"
-    total=$(( total + $(dwidth "$label") + 3 ))
+    total=$(( total + $(dwidth "$label") + 2 ))
   done
-  [ "$total" -gt $(( cols - 4 )) ] && vertical=1
-  if [ "$vertical" = 1 ]; then
+  if [ "$cols" -lt 36 ]; then
+    HOME_LAYOUT=vertical
+  elif [ "$total" -gt $(( cols - 2 )) ]; then
+    HOME_LAYOUT=wrap
+  fi
+  if [ "$HOME_LAYOUT" = vertical ]; then
     for i in "${!HOME_EN[@]}"; do
       label="$(L "${HOME_EN[$i]}" "${HOME_ZH[$i]}")"
       if [ "$i" = "$at" ]; then
@@ -3765,21 +3829,23 @@ home_bar() {
   printf ' ' >&2
   for i in "${!HOME_EN[@]}"; do
     label="$(L "${HOME_EN[$i]}" "${HOME_ZH[$i]}")"
-    if [ "$i" = "$at" ]; then
-      if [ "$COLOR" = 1 ]; then printf ' \033[44;97m %s \033[0m' "$label" >&2
-      else printf ' [%s]' "$label" >&2; fi
-    else
-      printf ' %s%s%s' "$C_DIM" "$label" "$C_0" >&2
+    w=$(( $(dwidth "$label") + 2 ))
+    if [ "$HOME_LAYOUT" = wrap ] && [ "$row" -gt 0 ] && [ $(( row + w )) -gt $(( cols - 2 )) ]; then
+      printf '\n ' >&2
+      row=0
     fi
+    printf ' ' >&2
+    home_item "$i" "$at"
+    row=$(( row + w ))
   done
-  printf '  %s%s%s\n' "$C_DIM" "$(L "L language" "L 语言")" "$C_0" >&2
+  printf '\n' >&2
 }
 
 home_open() {
   case "$1" in
     0) return 0 ;;
     1) run_wizard; pause ;;
-    2) run_audit; pause ;;
+    2) run_audit; audit_followup ;;
     3) keys_menu || true ;;
     4) users_menu || true ;;
     5) f2b_menu || true ;;
@@ -3803,18 +3869,24 @@ main_menu() {
     home_bar "$at"
     printf '\n  %s%s%s\n' "$C_BOLD" "$(L "${HOME_EN[$at]}" "${HOME_ZH[$at]}")" "$C_0" >&2
     printf '  %s%s%s\n\n' "$C_DIM" "$(L "${HOME_DEN[$at]}" "${HOME_DZH[$at]}")" "$C_0" >&2
-    if [ "$at" = 0 ]; then status_panel; fi
-    if [ "$hint" = 1 ]; then
-      printf '  %s%s%s\n' "$C_Y" "$(L "Overview stays here. Move left or right to an action, then press Enter." "总览停在这里。左右移到要做的事，再按回车进入。")" "$C_0" >&2
+    if [ "$at" = 0 ]; then
+      status_panel
+      overview_issues
+    else
+      status_line
     fi
-    printf '\n  %s%s%s\n' "$C_DIM" "$(L "Left/Right move    Enter open    L language    R refresh    Q quit" "左右移动    回车进入    L 语言    R 刷新    Q 退出")" "$C_0" >&2
+    if [ "$HOME_LAYOUT" = vertical ]; then
+      printf '\n  %s%s%s\n' "$C_DIM" "$(L "Up/Down move    Enter open    1-9 jump    L language    R refresh    Q quit" "上下移动    回车进入    1-9 跳转    L 语言    R 刷新    Q 退出")" "$C_0" >&2
+    else
+      printf '\n  %s%s%s\n' "$C_DIM" "$(L "Left/Right move    Enter open    1-9 jump    L language    R refresh    Q quit" "左右移动    回车进入    1-9 跳转    L 语言    R 刷新    Q 退出")" "$C_0" >&2
+    fi
     tui_read_key key || return 0
     case "$key" in
       LEFT|UP) at=$(( (at + n - 1) % n )); hint=0 ;;
       RIGHT|DOWN) at=$(( (at + 1) % n )); hint=0 ;;
       ENTER)
-        if [ "$at" = 0 ]; then hint=1
-        else hint=0; home_open "$at"; audit_collect || true; fi ;;
+        if [ "$at" = 0 ]; then at=2; fi
+        hint=0; home_open "$at"; audit_collect || true ;;
       l|L) tui_toggle_lang; audit_collect || true; hint=0 ;;
       r|R) audit_collect || true; hint=0 ;;
       q|Q|ESC) return 0 ;;
@@ -3989,7 +4061,7 @@ main() {
       fi
       main_menu ;;
     wizard)  run_wizard ;;
-    audit)   banner; run_audit ;;
+    audit)   banner; run_audit; audit_followup ;;
     restore) run_restore ;;
     keys)    keys_menu ;;
     users)   users_menu ;;
