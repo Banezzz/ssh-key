@@ -30,7 +30,7 @@ umask 077
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 export LC_ALL=C
 
-SCRIPT_VERSION="3.2.2"
+SCRIPT_VERSION="3.3.0"
 DEFAULT_PORT="54271"
 DEFAULT_CONFIRM_TIMEOUT=180
 SSH_SELFTEST_TIMEOUT=5
@@ -222,7 +222,7 @@ clear_screen() { if [ -t 2 ]; then printf '\033[H\033[2J' >&2; fi; }
 pause() {
   [ -n "$TTY_FD" ] && [ "$ASSUME_YES" = 0 ] || return 0
   local _x
-  printf '\n  %s%s%s' "$C_DIM" "$(L "Press Enter to return to the menu..." "按回车键返回菜单...")" "$C_0" >&2
+  printf '\n  %s%s%s' "$C_DIM" "$(L "Press Enter to continue..." "按回车键继续...")" "$C_0" >&2
   read_tty _x "" || true
 }
 
@@ -324,31 +324,22 @@ ask() {
 }
 
 # ask_yn "Question" y|n   -> 0 = yes
+# Interactive sessions use the same chooser as the option bar.
 ask_yn() {
-  local q="$1" d="$2" a hint
-  if [ "$d" = y ]; then hint="Y/n"; else hint="y/N"; fi
+  local q="$1" d="$2" a hint c="" start=0
   if [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
     [ "$d" = y ]
     return
   fi
-  while true; do
-    read_tty a "$(prompt_fmt "$q" "$hint")" || a=""
-    a="$(lower "$(trim "$a")")"
-    _log "ASK   $q -> ${a:-$d}"
-    case "${a:-$d}" in
-      y|yes|是) return 0 ;;
-      n|no|否)  return 1 ;;
-      *) say "  $(L "Please answer y or n." "请输入 y 或 n。")" ;;
-    esac
-  done
-}
-
-# menu_item KEY "english" "中文" ["description"]
-menu_item() {
-  local key="$1" label desc=""
-  label="$(L "$2" "$3")"
-  [ $# -ge 4 ] && desc="$4"
-  printf '   %s%2s%s  %s %s%s%s\n' "$C_C$C_BOLD" "$key" "$C_0" "$(pad "$label" 20)" "$C_DIM" "$desc" "$C_0" >&2
+  tui_reset
+  TUI_TITLE_EN="$q"
+  TUI_TITLE_ZH="$q"
+  tui_add y "Yes" "是" "Confirm this choice." "确认这项选择。"
+  tui_add n "No" "否" "Leave this unchanged." "保持现状，不做这项修改。"
+  [ "$d" = n ] && start=1
+  tui_choose c "$start" || { _log "ASK   $q -> cancel"; return 1; }
+  _log "ASK   $q -> $c"
+  [ "$c" = y ]
 }
 
 # ----------------------------------------------------------------------------
@@ -358,6 +349,8 @@ menu_item() {
 TUI_KEYS=() TUI_EN=() TUI_ZH=() TUI_DEN=() TUI_DZH=()
 TUI_TITLE_EN="" TUI_TITLE_ZH="" TUI_HEADER_FN="" TUI_HEADER_ARG=""
 TUI_AT=0
+TUI_PICKED=()
+TUI_ON=()
 
 tui_cols() {
   local c=""
@@ -371,6 +364,7 @@ tui_reset() {
   TUI_KEYS=(); TUI_EN=(); TUI_ZH=(); TUI_DEN=(); TUI_DZH=()
   TUI_TITLE_EN=""; TUI_TITLE_ZH=""
   TUI_HEADER_FN=""; TUI_HEADER_ARG=""
+  TUI_PICKED=(); TUI_ON=()
 }
 
 tui_add() { # tui_add KEY "english" "中文" ["desc en" "desc zh"]
@@ -391,6 +385,8 @@ tui_read_key() {
   IFS= read -rsn1 -u "$TTY_FD" k || return 1
   if [ -z "$k" ] || [ "$k" = $'\n' ] || [ "$k" = $'\r' ]; then
     k=ENTER
+  elif [ "$k" = " " ]; then
+    k=SPACE
   elif [ "$k" = $'\177' ] || [ "$k" = $'\b' ]; then
     k=BACK
   elif [ "$k" = $'\033' ] || [ "$k" = $'\233' ]; then
@@ -428,10 +424,18 @@ tui_read_key() {
 }
 
 tui_footer() {
-  printf '\n  %s%s%s\n' "$C_DIM" "$(L "Up/Down move    Enter select    Q back" "上下移动    回车选择    Q 返回")" "$C_0" >&2
+  printf '\n  %s%s%s\n' "$C_DIM" "$(L "Up/Down move    Enter select    L language    Q back" "上下移动    回车选择    L 语言    Q 返回")" "$C_0" >&2
 }
 
-# tui_choose VAR -> 0 and the chosen key, 1 if cancelled
+tui_index_of() { # tui_index_of KEY -> prints the row, or 0
+  local i
+  for i in "${!TUI_KEYS[@]}"; do
+    if [ "${TUI_KEYS[$i]}" = "$1" ]; then printf '%s' "$i"; return 0; fi
+  done
+  printf '0'
+}
+
+# tui_choose VAR [START] -> 0 and the chosen key, 1 if cancelled
 tui_choose() {
   local __out="$1" n j=0 key="" label desc
   n=${#TUI_KEYS[@]}
@@ -440,7 +444,7 @@ tui_choose() {
     printf -v "$__out" '%s' "${TUI_KEYS[0]}"
     return 0
   fi
-  TUI_AT=0
+  TUI_AT="${2:-0}"
   while true; do
     clear_screen
     if [ -n "$TUI_HEADER_FN" ]; then "$TUI_HEADER_FN" ${TUI_HEADER_ARG:+"$TUI_HEADER_ARG"}; fi
@@ -471,14 +475,91 @@ tui_choose() {
       ENTER)
         printf -v "$__out" '%s' "${TUI_KEYS[$TUI_AT]}"
         return 0 ;;
+      l|L) tui_toggle_lang ;;
       ESC|BACK|q|Q) return 1 ;;
       *)
         for (( j = 0; j < n; j++ )); do
           if [ "$key" = "${TUI_KEYS[$j]}" ]; then
             printf -v "$__out" '%s' "$key"
+            TUI_AT="$j"
             return 0
           fi
         done ;;
+    esac
+  done
+}
+
+# tui_yn "english" "中文" y|n [back]
+# 0 = yes, 1 = no, 2 = back/cancel when the optional back row is enabled
+tui_yn() {
+  local c="" start=0
+  if [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
+    [ "$3" = y ] && return 0
+    return 1
+  fi
+  tui_reset
+  TUI_TITLE_EN="$1"
+  TUI_TITLE_ZH="$2"
+  tui_add y "Yes" "是" "Confirm this choice." "确认这项选择。"
+  tui_add n "No" "否" "Skip this change." "跳过这项修改。"
+  [ "${4:-0}" = 1 ] && tui_add back "Back" "返回" "Return to the previous step." "回到上一步。"
+  [ "$3" = n ] && start=1
+  tui_choose c "$start" || { [ "${4:-0}" = 1 ] && return 2; return 1; }
+  case "$c" in
+    y) return 0 ;;
+    back) return 2 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Multi-select. Space toggles the highlighted row. Enter confirms.
+# Selected keys are stored in TUI_PICKED.
+tui_pick_many() {
+  local n j=0 key="" label desc mark
+  n=${#TUI_KEYS[@]}
+  [ "$n" -gt 0 ] || return 1
+  TUI_AT=0
+  TUI_PICKED=()
+  TUI_ON=()
+  for (( j = 0; j < n; j++ )); do TUI_ON+=(0); done
+  while true; do
+    clear_screen
+    if [ -n "$TUI_HEADER_FN" ]; then "$TUI_HEADER_FN" ${TUI_HEADER_ARG:+"$TUI_HEADER_ARG"}; fi
+    printf '\n  %s%s%s\n' "$C_BOLD" "$(L "$TUI_TITLE_EN" "$TUI_TITLE_ZH")" "$C_0" >&2
+    printf '  %s%s%s\n' "$C_DIM" "$(rep "$B_H" 36)" "$C_0" >&2
+    for (( j = 0; j < n; j++ )); do
+      label="$(L "${TUI_EN[$j]}" "${TUI_ZH[$j]}")"
+      if [ "${TUI_ON[$j]}" = 1 ]; then mark="[x]"; else mark="[ ]"; fi
+      if [ "$j" = "$TUI_AT" ]; then
+        if [ "$COLOR" = 1 ]; then
+          printf '  \033[44;97m %s %s \033[0m\n' "$mark" "$label" >&2
+        else
+          printf '  > %s %s\n' "$mark" "$label" >&2
+        fi
+      else
+        printf '    %s %s%s%s\n' "$mark" "$C_DIM" "$label" "$C_0" >&2
+      fi
+    done
+    desc="$(L "${TUI_DEN[$TUI_AT]}" "${TUI_DZH[$TUI_AT]}")"
+    if [ -n "$desc" ]; then
+      printf '\n  %s%s%s\n' "$C_DIM" "$desc" "$C_0" >&2
+    fi
+    printf '\n  %s%s%s\n' "$C_DIM" "$(L "Up/Down move    Space toggle    Enter confirm    Q back" "上下移动    空格勾选    回车确认    Q 返回")" "$C_0" >&2
+    tui_read_key key || return 1
+    case "$key" in
+      UP|LEFT) TUI_AT=$(( (TUI_AT + n - 1) % n )) ;;
+      DOWN|RIGHT) TUI_AT=$(( (TUI_AT + 1) % n )) ;;
+      SPACE)
+        if [ "${TUI_ON[$TUI_AT]}" = 1 ]; then TUI_ON[$TUI_AT]=0; else TUI_ON[$TUI_AT]=1; fi ;;
+      ENTER)
+        TUI_PICKED=()
+        for (( j = 0; j < n; j++ )); do
+          [ "${TUI_ON[$j]}" = 1 ] && TUI_PICKED+=("${TUI_KEYS[$j]}")
+        done
+        [ ${#TUI_PICKED[@]} -gt 0 ] || continue
+        return 0 ;;
+      l|L) tui_toggle_lang ;;
+      ESC|BACK|q|Q) return 1 ;;
     esac
   done
 }
@@ -538,7 +619,8 @@ ssh-hardening v$SCRIPT_VERSION — VPS / 独立服务器 SSH 安全加固工具
 
 用法：sudo bash main.sh [选项] [端口] [sshd_config]
       不带参数时进入全屏选项栏：左右方向键切换，回车进入。
-      打开后先看总览，确认之前不会修改系统。按 L 切换中英文。
+      打开后先看总览，确认之前不会修改系统。总览上回车打开体检。
+      按 L 切换中英文，1-9 跳到对应项。
 
 功能模式
       --wizard             直接进入一键加固向导
@@ -587,8 +669,8 @@ ssh-hardening v$SCRIPT_VERSION — SSH & baseline security toolkit for VPS / ded
 
 Usage: sudo bash main.sh [options] [port] [sshd_config]
        With no arguments a full-screen option bar opens. Left/Right move,
-       Enter opens the highlighted action. The overview is read-only.
-       Press L to switch between English and Chinese.
+       Enter opens the highlighted action. Enter on Overview opens the check.
+       Press L to switch language, or 1-9 to jump to an item.
 
 Tools
       --wizard             Go straight to the hardening wizard
@@ -1432,7 +1514,9 @@ ask_sudo_mode() { # ask_sudo_mode VAR USER
   tui_add none "No sudo" "不授予 sudo" \
     "This account cannot use sudo." \
     "该账户不能使用 sudo。"
+  tui_add back "Back" "返回" "Return to the previous step." "回到上一步。"
   tui_choose __c || return 1
+  [ "$__c" = back ] && return 1
   printf -v "$1" '%s' "$__c"
 }
 
@@ -1446,7 +1530,13 @@ plan_new_user() {
       hint "A non-root sudo user is recommended: root SSH login can then be disabled entirely." \
            "建议创建一个非 root 的 sudo 用户，这样可以完全禁止 root 通过 SSH 登录。"
     fi
-    ask_yn "$(L "Create a new sudo user for SSH login?" "创建一个新的 sudo 用户用于 SSH 登录？")" "$def_create" || return 0
+    local yn=0
+    tui_yn "Create a new sudo user for SSH login?" "创建一个新的 sudo 用户用于 SSH 登录？" "$def_create" 1 || yn=$?
+    case "$yn" in
+      0) ;;
+      2) return 2 ;;
+      *) return 0 ;;
+    esac
     ask_new_username name || return 0
   fi
   valid_new_username "$name" || die "Invalid username: $name" "无效的用户名：$name"
@@ -1468,7 +1558,9 @@ plan_new_user() {
       tui_add 2 "Paste different keys" "粘贴其他公钥" \
         "The next screen asks you to paste them." \
         "下一步再粘贴公钥。"
+      tui_add back "Back" "返回" "Skip creating this user." "不创建这个用户。"
       tui_choose choice || { NEW_USER=""; return 0; }
+      [ "$choice" = back ] && { NEW_USER=""; return 0; }
     fi
   else
     choice=2
@@ -1623,18 +1715,53 @@ random_port() { # a free port below the default ephemeral range (no reservation 
 # ----------------------------------------------------------------------------
 # Wizard steps
 # ----------------------------------------------------------------------------
+port_ok() { # port_ok PORT -> 0 if the port can be used
+  local p="$1"
+  [[ "$p" =~ ^[0-9]+$ ]] || return 1
+  p=$((10#$p))
+  if [ "$p" -ne 22 ] && { [ "$p" -lt 1024 ] || [ "$p" -gt 65535 ]; }; then return 1; fi
+  if port_listening "$p" && ! in_list "$p" "$CUR_PORTS"; then return 1; fi
+  return 0
+}
+
 select_port() {
-  local p="$OPT_PORT" lo hi
+  local p="$OPT_PORT" lo hi choice="" keep=""
+  keep="${CUR_PORTS%% *}"
   if [ -z "$p" ]; then
-    hint "Current port: $CUR_PORTS. Enter a port, press Enter for $DEFAULT_PORT, or 'r' for a random free port." \
-         "当前端口：$CUR_PORTS。输入新端口；直接回车使用 $DEFAULT_PORT；输入 r 随机选择一个空闲端口。"
-    while true; do
-      ask p "$(L "SSH port" "SSH 端口")" "$DEFAULT_PORT"
-      case "$(lower "$p")" in r|random) p="$(random_port)"; info "Picked port $p" "已选择端口 $p" ;; esac
-      if [[ "$p" =~ ^[0-9]+$ ]] && { [ "$((10#$p))" -eq 22 ] || { [ "$((10#$p))" -ge 1024 ] && [ "$((10#$p))" -le 65535 ]; }; }; then break; fi
-      warn "Port must be 22 or between 1024 and 65535." "端口必须是 22 或 1024-65535 之间的数字。"
-      [ "$ASSUME_YES" = 1 ] && die "Invalid port: $p" "无效端口：$p"
-    done
+    if [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
+      p="$DEFAULT_PORT"
+    else
+      while true; do
+        tui_reset
+        TUI_TITLE_EN="SSH port"
+        TUI_TITLE_ZH="SSH 端口"
+        tui_add default "Use recommended port $DEFAULT_PORT" "使用推荐端口 $DEFAULT_PORT" \
+          "Current port: ${CUR_PORTS:-unknown}." "当前端口：${CUR_PORTS:-未知}。"
+        if [ -n "$keep" ] && [ "$keep" != "$DEFAULT_PORT" ]; then
+          tui_add keep "Keep current port $keep" "保持当前端口 $keep" \
+            "Leave sshd on the port it already uses." "sshd 继续使用现在的端口。"
+        fi
+        tui_add random "Pick a random free port" "随机选择一个空闲端口" \
+          "Chooses an unused port below the ephemeral range." "选择临时端口范围以下的空闲端口。"
+        tui_add custom "Type a port" "输入端口" \
+          "22, or a number from 1024 to 65535." "22，或 1024 到 65535 之间的数字。"
+        tui_add back "Back" "返回" "Leave the wizard. Nothing has been changed." "离开向导。尚未做任何修改。"
+        tui_choose choice || return 1
+        case "$choice" in
+          default) p="$DEFAULT_PORT" ;;
+          keep) p="$keep" ;;
+          random) p="$(random_port)" ;;
+          custom)
+            ask p "$(L "SSH port" "SSH 端口")" "$DEFAULT_PORT"
+            case "$(lower "$p")" in r|random) p="$(random_port)" ;; esac ;;
+          back) return 1 ;;
+        esac
+        if port_ok "$p"; then break; fi
+        warn "Port $p cannot be used. Choose 22 or 1024-65535, and make sure nothing else is listening." \
+             "端口 $p 不可用。请选择 22 或 1024-65535，并确认没有其他服务占用。"
+        p=""
+      done
+    fi
   fi
   [[ "$p" =~ ^[0-9]+$ ]] || die "Port must be numeric." "端口必须是数字。"
   p=$((10#$p))
@@ -1645,6 +1772,7 @@ select_port() {
     die "Port $p is already used by another service (check: ss -ltnp | grep :$p)." \
         "端口 $p 已被其他服务占用（检查：ss -ltnp | grep :$p）。"
   fi
+  PORT_IN_EPHEMERAL=0
   if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then
     read -r lo hi </proc/sys/net/ipv4/ip_local_port_range || true
     if [ -n "${lo:-}" ] && [ "$p" -ge "$lo" ] && [ "$p" -le "$hi" ]; then
@@ -1658,8 +1786,14 @@ select_port() {
 }
 
 select_target_user() {
-  local u="$OPT_USER" def="${SUDO_USER:-root}"
-  [ -n "$u" ] || ask u "$(L "SSH login user (keys are installed for this account)" "SSH 登录用户（公钥将安装到该账户）")" "$def"
+  local u="$OPT_USER"
+  if [ -z "$u" ]; then
+    if [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
+      u="${SUDO_USER:-root}"
+    else
+      pick_user u || return 1
+    fi
+  fi
   id "$u" >/dev/null 2>&1 || die "User not found: $u" "用户不存在：$u"
   TARGET_USER="$u"
   TARGET_HOME="$(user_field "$u" 6)"
@@ -1695,10 +1829,24 @@ collect_target_keys() { # collect_target_keys [require-new]
             "只添加公钥模式需要一把新公钥。请传入 -k/--key 或 --key-file。"
       fi
       read_keys_interactive TARGET_NEW_KEYS "$TARGET_KEY_FILE"
+    elif [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
+      :
     elif [ "$TARGET_EXISTING_KEYS" -gt 0 ]; then
-      if ! ask_yn "$(L "Use the existing key(s) without adding new ones?" "直接使用现有公钥，不再添加？")" y; then
-        read_keys_interactive TARGET_NEW_KEYS "$TARGET_KEY_FILE"
-      fi
+      local keychoice=""
+      tui_reset
+      TUI_TITLE_EN="Public keys for $TARGET_USER"
+      TUI_TITLE_ZH="$TARGET_USER 的公钥"
+      tui_add keep "Use the existing keys" "使用现有公钥" \
+        "$TARGET_EXISTING_KEYS usable key(s) are already installed." \
+        "已经安装了 $TARGET_EXISTING_KEYS 把可用公钥。"
+      tui_add add "Add more keys" "再添加公钥" \
+        "Paste a key, or type gh:username." "粘贴公钥，或输入 gh:用户名。"
+      tui_add back "Back" "返回" "Choose a different login user." "重新选择登录用户。"
+      tui_choose keychoice || return 2
+      case "$keychoice" in
+        add) read_keys_interactive TARGET_NEW_KEYS "$TARGET_KEY_FILE" ;;
+        back) return 2 ;;
+      esac
     else
       warn "No usable key found for '$TARGET_USER'. You must add at least one." "'$TARGET_USER' 没有可用公钥，至少需要添加一把。"
       read_keys_interactive TARGET_NEW_KEYS "$TARGET_KEY_FILE"
@@ -1708,7 +1856,10 @@ collect_target_keys() { # collect_target_keys [require-new]
     [ ${#TARGET_NEW_KEYS[@]} -gt 0 ] || die "No new SSH key to add. Nothing was changed." "没有新的 SSH 公钥可添加，未做任何修改。"
     return 0
   fi
-  [ $(( TARGET_EXISTING_KEYS + ${#TARGET_NEW_KEYS[@]} )) -gt 0 ] || die "No usable SSH key for '$TARGET_USER'. Cannot continue." "'$TARGET_USER' 没有可用的 SSH 公钥，无法继续。"
+  if [ $(( TARGET_EXISTING_KEYS + ${#TARGET_NEW_KEYS[@]} )) -le 0 ]; then
+    warn "No usable SSH key for '$TARGET_USER'." "'$TARGET_USER' 没有可用的 SSH 公钥。"
+    return 2
+  fi
 }
 
 select_level() {
@@ -1731,7 +1882,9 @@ select_level() {
   tui_add strict "strict" "严格" \
     "Also disables root login, forwarding and tunnels, and keeps modern algorithms only. Breaks VS Code Remote-SSH and ssh -L/-D." \
     "同时禁止 root 登录、端口转发和隧道，只保留现代算法。VS Code Remote-SSH 和 ssh -L/-D 会不可用。"
-  tui_choose picked || return 1
+  tui_add back "Back" "返回" "Return to the previous step." "回到上一步。"
+  tui_choose picked "$(tui_index_of "${LEVEL:-standard}")" || return 1
+  [ "$picked" = back ] && return 1
   LEVEL="$picked"
   ok "Level: $(level_name "$LEVEL")" "等级：$(level_name "$LEVEL")"
 }
@@ -1757,13 +1910,35 @@ decide_root_login() {
         fi
         warn "Strict disables root SSH login and no SSH user with sudo rights was found." "严格等级会禁止 root 登录，但没有找到具有 sudo 权限的 SSH 用户。"
         hint "You would need 'su' with the root password to administer the server." "之后需要用 root 密码执行 su 才能管理服务器。"
-        ask_yn "$(L "Continue anyway?" "仍然继续？")" n || die "Aborted." "已中止。"
+        local yn=0
+        tui_yn "Continue anyway?" "仍然继续？" n 1 || yn=$?
+        case "$yn" in
+          0) ;;
+          2) return 2 ;;
+          *) die "Aborted." "已中止。" ;;
+        esac
       fi ;;
     standard)
       if [ -n "$OPT_ROOT_LOGIN" ]; then ROOT_LOGIN="$OPT_ROOT_LOGIN"
       elif [ "$ASSUME_YES" = 1 ]; then ROOT_LOGIN=prohibit-password
       elif [ -n "$admin" ]; then
-        if ask_yn "$(L "Disable root SSH login completely (admin via '$admin' + sudo)?" "完全禁止 root 通过 SSH 登录？（改用 '$admin' + sudo 管理）")" y; then ROOT_LOGIN=no; else ROOT_LOGIN=prohibit-password; fi
+        tui_reset
+        TUI_TITLE_EN="Root SSH login"
+        TUI_TITLE_ZH="root 的 SSH 登录"
+        tui_add no "Disable root login" "完全禁止 root 登录" \
+          "Administrators log in as '$admin' and use sudo." \
+          "管理员改用 '$admin' 登录，再执行 sudo。"
+        tui_add keys "Allow root with a key only" "root 仅允许密钥登录" \
+          "Root can still log in, but only with a public key." \
+          "root 仍可登录，但只能使用公钥。"
+        tui_add back "Back" "返回" "Return to the previous step." "回到上一步。"
+        local rootpick=""
+        tui_choose rootpick || return 2
+        case "$rootpick" in
+          no) ROOT_LOGIN=no ;;
+          keys) ROOT_LOGIN=prohibit-password ;;
+          back) return 2 ;;
+        esac
       else
         ROOT_LOGIN=prohibit-password
       fi
@@ -1798,7 +1973,13 @@ decide_allow_users() {
   if [ "$OPT_ALLOW_USERS" != 1 ]; then
     hint "AllowUsers restricts SSH logins to an explicit list: $list" "AllowUsers 白名单：只允许这些用户通过 SSH 登录：$list"
     [ -n "$others" ] && warn "These users also have keys and would LOSE SSH access:$others" "以下用户也有公钥，启用后将无法再通过 SSH 登录：$others"
-    ask_yn "$(L "Enable AllowUsers?" "启用 AllowUsers 白名单？")" "$def" || return 0
+    local yn=0
+    tui_yn "Enable AllowUsers? Only this list could log in: $list" "启用 AllowUsers 白名单？启用后只有这些用户能登录：$list" "$def" 1 || yn=$?
+    case "$yn" in
+      0) ;;
+      2) return 2 ;;
+      *) return 0 ;;
+    esac
     local extra=""
     ask extra "$(L "Additional users to allow (space separated, empty for none)" "额外允许的用户（空格分隔，留空表示没有）")" ""
     for u in $extra; do
@@ -1808,13 +1989,26 @@ decide_allow_users() {
   ALLOW_USERS="$list"
 }
 
+wizard_ask() { # wizard_ask "en" "zh" y|n -> sets WIZARD_YES, returns 2 on back
+  local yn=0
+  tui_yn "$1" "$2" "$3" 1 || yn=$?
+  case "$yn" in
+    0) WIZARD_YES=1; return 0 ;;
+    2) return 2 ;;
+    *) WIZARD_YES=0; return 0 ;;
+  esac
+}
+
 select_modules() {
   local def=n
+  WIZARD_YES=0
   [ "$LEVEL" != basic ] && def=y
+  DO_FIREWALL=0 DO_FAIL2BAN=0 DO_AUTOUPD=0 DO_SYSCTL=0 DO_NOTIFY=0
   # Firewall opening is a safety measure, on by default whenever a firewall is active
   if [ -n "$OPT_FIREWALL" ]; then DO_FIREWALL="$OPT_FIREWALL"
   elif [ "$FW" != none ]; then
-    if ask_yn "$(L "Open TCP $PORT in the active firewall ($FW)?" "在当前防火墙（$FW）中放行 TCP $PORT？")" y; then DO_FIREWALL=1; fi
+    wizard_ask "Open TCP $PORT in the active firewall ($FW)?" "在当前防火墙（$FW）中放行 TCP $PORT？" y || return 2
+    DO_FIREWALL="$WIZARD_YES"
   else
     hint "No active host firewall detected — remember your provider's security group / cloud firewall." \
          "未检测到主机防火墙——别忘了在云服务商的安全组/防火墙中放行新端口。"
@@ -1825,16 +2019,26 @@ select_modules() {
     return 0
   fi
   if [ -n "$OPT_FAIL2BAN" ]; then DO_FAIL2BAN="$OPT_FAIL2BAN"
-  elif ask_yn "$(L "Install fail2ban (ban IPs with repeated SSH failures)?" "安装 fail2ban（自动封禁反复登录失败的 IP）？")" "$def"; then DO_FAIL2BAN=1; fi
+  else
+    wizard_ask "Install fail2ban (ban IPs with repeated SSH failures)?" "安装 fail2ban（自动封禁反复登录失败的 IP）？" "$def" || return 2
+    DO_FAIL2BAN="$WIZARD_YES"
+  fi
   if [ -n "$OPT_AUTOUPD" ]; then DO_AUTOUPD="$OPT_AUTOUPD"
-  elif ask_yn "$(L "Enable automatic security updates?" "启用自动安全更新？")" "$def"; then DO_AUTOUPD=1; fi
+  else
+    wizard_ask "Enable automatic security updates?" "启用自动安全更新？" "$def" || return 2
+    DO_AUTOUPD="$WIZARD_YES"
+  fi
   if [ "$CONTAINER_KIND" = system ]; then
     hint "System container ($VIRT): kernel sysctl hardening is usually not permitted; skipped." \
          "系统容器（$VIRT）通常不允许修改内核参数，跳过 sysctl 加固。"
   elif [ -n "$OPT_SYSCTL" ]; then DO_SYSCTL="$OPT_SYSCTL"
-  elif ask_yn "$(L "Apply kernel/network sysctl hardening?" "应用内核/网络参数（sysctl）加固？")" "$def"; then DO_SYSCTL=1; fi
+  else
+    wizard_ask "Apply kernel/network sysctl hardening?" "应用内核/网络参数（sysctl）加固？" "$def" || return 2
+    DO_SYSCTL="$WIZARD_YES"
+  fi
   if [ "$ASSUME_YES" = 0 ] && [ "$(eff usepam)" = yes ] && [ ! -f "$NOTIFY_CONF" ]; then
-    if ask_yn "$(L "Set up login alerts (Telegram / WeCom / DingTalk / Feishu / webhook) afterwards?" "完成后配置登录提醒（Telegram / 企业微信 / 钉钉 / 飞书 / Webhook）？")" n; then DO_NOTIFY=1; fi
+    wizard_ask "Set up login alerts afterwards?" "完成后配置登录提醒？" n || return 2
+    DO_NOTIFY="$WIZARD_YES"
   fi
 }
 
@@ -2669,7 +2873,7 @@ final_report() {
   card_kv "$(L "Connect" "连接命令")" "$C_BOLD ssh -p $PORT $(login_user)@$SERVER_IP $C_0"
   card_kv "$(L "Restore" "恢复")" "sudo sh $BACKUP_DIR/restore.sh"
   card_kv "$(L "Log" "日志")" "$LOG_FILE"
-  card_close "$(L "Re-run this script any time for the menu: security score, keys, logins, alerts..." "随时重新运行本脚本即可进入菜单：安全评分、公钥、登录记录、登录提醒……")"
+  card_close "$(L "Re-run this script any time for the option bar: score, keys, logins, alerts..." "随时重新运行本脚本即可打开选项栏：安全评分、公钥、登录记录、登录提醒……")"
   if [ "$CONFIRMED_LOGIN" != 1 ]; then
     warn "Do NOT close this session until a new login on port $PORT has worked." "在确认新端口 $PORT 能登录之前，不要关闭当前会话。"
   fi
@@ -2697,41 +2901,77 @@ run_wizard() {
   load_eff || die "Could not read the effective sshd configuration (sshd -T)." "无法读取 sshd 实际生效配置（sshd -T）。"
   refresh_cur_ports
 
-  wstep 1 "SSH port" "SSH 端口"
-  select_port
-
-  wstep 2 "Login user & public keys" "登录用户与公钥"
-  select_target_user
-  load_eff || true   # re-evaluate with the target user (Match blocks)
-  collect_target_keys
-  check_authorized_keys_file
-  check_account_usable "$TARGET_USER"
-
-  wstep 3 "Hardening level" "加固等级"
-  select_level || { info "Cancelled. Nothing was changed." "已取消，未做任何修改。"; return 0; }
-
-  wstep 4 "Accounts & root login" "账户与 root 登录"
-  local need_admin=0
-  if [ "$LEVEL" != basic ] && { [ "$TARGET_USER" = root ] || ! user_has_sudo "$TARGET_USER"; }; then need_admin=1; fi
-  if [ -n "$OPT_NEW_USER" ] || [ "$ASSUME_YES" = 0 ]; then plan_new_user "$need_admin"; fi
-  decide_root_login
-  decide_allow_users
-  case "$ROOT_LOGIN" in
-    no) ok "Root SSH login: disabled" "root 登录：禁止" ;;
-    prohibit-password|without-password) ok "Root SSH login: key only" "root 登录：仅允许密钥" ;;
-    *) ok "Root SSH login: unchanged (passwords are disabled for everyone)" "root 登录：不变（所有用户的密码登录都会关闭）" ;;
-  esac
-
-  wstep 5 "Extra protection" "附加防护"
-  select_modules
-
-  wstep 6 "Review" "确认计划"
-  show_plan
-  if [ "$DRY_RUN" = 1 ]; then
-    ok "Dry run: no changes were made." "试运行：未做任何修改。"
-    return 0
-  fi
-  ask_yn "$(L "Apply these changes now?" "现在执行以上修改？")" y || { info "Cancelled. Nothing was changed." "已取消，未做任何修改。"; return 0; }
+  local step=1 need_admin=0 rc=0 planpick=""
+  while [ "$step" -le 6 ]; do
+    case "$step" in
+      1)
+        wstep 1 "SSH port" "SSH 端口"
+        select_port || { info "Cancelled. Nothing was changed." "已取消，未做任何修改。"; return 0; }
+        step=2 ;;
+      2)
+        wstep 2 "Login user & public keys" "登录用户与公钥"
+        if ! select_target_user; then step=1; continue; fi
+        load_eff || true
+        TARGET_NEW_KEYS=()
+        collect_target_keys; rc=$?
+        if [ "$rc" = 2 ]; then step=2; continue; fi
+        check_authorized_keys_file
+        check_account_usable "$TARGET_USER"
+        step=3 ;;
+      3)
+        wstep 3 "Hardening level" "加固等级"
+        select_level || { step=2; continue; }
+        step=4 ;;
+      4)
+        wstep 4 "Accounts & root login" "账户与 root 登录"
+        need_admin=0
+        NEW_USER=""; NEW_USER_SUDO=""; NEW_USER_KEYSRC=""; NEW_USER_KEYS=()
+        if [ "$LEVEL" != basic ] && { [ "$TARGET_USER" = root ] || ! user_has_sudo "$TARGET_USER"; }; then need_admin=1; fi
+        if [ -n "$OPT_NEW_USER" ] || [ "$ASSUME_YES" = 0 ]; then
+          plan_new_user "$need_admin"; rc=$?
+          if [ "$rc" = 2 ]; then step=3; continue; fi
+        fi
+        decide_root_login; rc=$?
+        if [ "$rc" = 2 ]; then step=3; continue; fi
+        decide_allow_users; rc=$?
+        if [ "$rc" = 2 ]; then step=3; continue; fi
+        case "$ROOT_LOGIN" in
+          no) ok "Root SSH login: disabled" "root 登录：禁止" ;;
+          prohibit-password|without-password) ok "Root SSH login: key only" "root 登录：仅允许密钥" ;;
+          *) ok "Root SSH login: unchanged (passwords are disabled for everyone)" "root 登录：不变（所有用户的密码登录都会关闭）" ;;
+        esac
+        step=5 ;;
+      5)
+        wstep 5 "Extra protection" "附加防护"
+        select_modules || { step=4; continue; }
+        step=6 ;;
+      6)
+        wstep 6 "Review" "确认计划"
+        show_plan
+        if [ "$DRY_RUN" = 1 ]; then
+          ok "Dry run: no changes were made." "试运行：未做任何修改。"
+          return 0
+        fi
+        if [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
+          :
+        else
+          tui_reset
+          TUI_TITLE_EN="Apply this plan?"
+          TUI_TITLE_ZH="执行这份计划？"
+          tui_add apply "Apply these changes" "执行以上修改" \
+            "Nothing has been written yet. A failed step rolls SSH back." \
+            "目前尚未写入。任一步失败都会回滚 SSH 配置。"
+          tui_add back "Back" "返回" "Change the extra protection choices." "返回修改附加防护。"
+          tui_add cancel "Cancel" "取消" "Leave without changing the server." "不修改服务器并离开。"
+          tui_choose planpick || { info "Cancelled. Nothing was changed." "已取消，未做任何修改。"; return 0; }
+          case "$planpick" in
+            back) step=5; continue ;;
+            cancel) info "Cancelled. Nothing was changed." "已取消，未做任何修改。"; return 0 ;;
+          esac
+        fi
+        step=7 ;;
+    esac
+  done
 
   section "Accounts & keys" "账户与公钥"
   TARGET_KEY_FILE="$(ensure_ssh_dir "$TARGET_USER")"
@@ -2805,11 +3045,11 @@ sysval() { cat "/proc/sys/${1//.//}" 2>/dev/null || true; }
 audit_collect() {
   AUD_CAT=() AUD_ST=() AUD_W=() AUD_MSG=() AUD_FIX=()
   local fixw fixf fixk fixu fixn v p weak
-  fixw="$(L "option bar: Harden" "选项栏：加固")"
-  fixk="$(L "option bar: Keys" "选项栏：公钥")"
-  fixu="$(L "option bar: Users" "选项栏：用户")"
-  fixf="$(L "option bar: Jail" "选项栏：封禁")"
-  fixn="$(L "option bar: Alerts" "选项栏：提醒")"
+  fixw="$(L "Open Harden on the option bar" "在选项栏打开「加固」")"
+  fixk="$(L "Open Keys on the option bar" "在选项栏打开「公钥」")"
+  fixu="$(L "Open Users on the option bar" "在选项栏打开「用户」")"
+  fixf="$(L "Open Bans on the option bar" "在选项栏打开「封禁」")"
+  fixn="$(L "Open Alerts on the option bar" "在选项栏打开「提醒」")"
 
   if ! sshd_test; then chk ssh FAIL 10 "$(L "sshd configuration test fails" "sshd 配置检查未通过"): $SSHD_TEST_OUT"; fi
   load_eff || true
@@ -2958,6 +3198,27 @@ run_audit() {
   fi
 }
 
+audit_followup() {
+  local c=""
+  pause
+  [ -n "$TTY_FD" ] && [ "$ASSUME_YES" = 0 ] || return 0
+  tui_reset
+  TUI_TITLE_EN="Open a fix"
+  TUI_TITLE_ZH="去处理一项"
+  tui_add harden "Harden SSH" "加固 SSH" "Opens the hardening wizard." "打开加固向导。"
+  tui_add keys "Manage keys" "管理公钥" "Add or remove public keys." "添加或删除公钥。"
+  tui_add bans "Open bans" "打开封禁" "Install fail2ban or manage banned addresses." "安装 fail2ban，或管理已封禁地址。"
+  tui_add alerts "Login alerts" "登录提醒" "Send a message on each SSH login." "每次 SSH 登录时推送消息。"
+  tui_add back "Back" "返回" "Return to the option bar." "返回选项栏。"
+  tui_choose c || return 0
+  case "$c" in
+    harden) home_open 1 ;;
+    keys) home_open 3 ;;
+    bans) home_open 5 ;;
+    alerts) home_open 7 ;;
+  esac
+}
+
 # ----------------------------------------------------------------------------
 # SSH key management
 # ----------------------------------------------------------------------------
@@ -3018,16 +3279,34 @@ backup_key_file() { # backup_key_file USER FILE
 }
 
 keys_delete() { # keys_delete USER
-  local user="$1" home file sel nums=() i lines="" n remain
+  local user="$1" home file nums=() i lines="" n remain l label
   home="$(user_field "$user" 6)"
   file="$home/.ssh/authorized_keys"
+  show_keys "$user"
   [ ${#KEYLIST_LINES[@]} -gt 0 ] || { info "No keys to delete." "没有可删除的公钥。"; return 0; }
-  ask sel "$(L "Number(s) to delete (e.g. 2 or 1,3)" "要删除的序号（如 2 或 1,3）")" ""
-  [ -n "$sel" ] || return 0
-  for i in ${sel//,/ }; do
-    [[ "$i" =~ ^[0-9]+$ ]] && [ "$i" -ge 1 ] && [ "$i" -le ${#KEYLIST_LINES[@]} ] || { warn "Invalid number: $i" "无效序号：$i"; return 1; }
+  tui_reset
+  TUI_TITLE_EN="Choose keys to delete"
+  TUI_TITLE_ZH="选择要删除的公钥"
+  TUI_HEADER_FN=show_keys
+  TUI_HEADER_ARG="$user"
+  i=0
+  while IFS= read -r l || [ -n "$l" ]; do
+    l="$(trim "$l")"
+    case "$l" in ""|\#*) continue ;; esac
+    i=$((i + 1))
+    if key_info "$l"; then
+      label="$(short_type) ${KI_BITS:-?} $(disp "${KI_COMMENT:-}")"
+    else
+      label="$(L "invalid line" "无效行") $(disp "${l:0:40}")"
+    fi
+    tui_add "$i" "$label" "$label" "Space marks this key. Enter deletes the marked keys." "空格勾选这把公钥。回车删除已勾选的公钥。"
+  done <"$file"
+  tui_pick_many || return 0
+  for i in "${TUI_PICKED[@]}"; do
+    [[ "$i" =~ ^[0-9]+$ ]] && [ "$i" -ge 1 ] && [ "$i" -le ${#KEYLIST_LINES[@]} ] || continue
     nums+=("${KEYLIST_LINES[$((i - 1))]}")
   done
+  [ ${#nums[@]} -gt 0 ] || return 0
   lines=" ${nums[*]} "
   # Safety: count usable keys that would remain
   remain=0
@@ -3071,7 +3350,7 @@ keys_add() { # keys_add USER
 }
 
 keys_user_menu() { # keys_user_menu USER
-  local user="$1" c=""
+  local user="$1" c="" at=0
   while true; do
     tui_reset
     TUI_TITLE_EN="SSH keys · $user"
@@ -3085,7 +3364,8 @@ keys_user_menu() { # keys_user_menu USER
       "Choose lines to remove. The file is backed up first." \
       "选择要删除的行。删除前会先备份。"
     tui_add back "Back" "返回" "Return to the option bar." "返回选项栏。"
-    tui_choose c || return 0
+    tui_choose c "$at" || return 0
+    at="$TUI_AT"
     case "$c" in
       a) keys_add "$user" || true; pause ;;
       d) keys_delete "$user" || true; pause ;;
@@ -3113,7 +3393,7 @@ pick_user() { # pick_user VAR "prompt" -> one of the login users
   done < <(login_users)
   [ ${#TUI_KEYS[@]} -gt 0 ] || { warn "No login-capable user found." "没有可登录的用户。"; return 1; }
   tui_add cancel "Cancel" "取消" "Return without choosing." "不选择并返回。"
-  tui_choose __sel || return 1
+  tui_choose __sel "$(tui_index_of "${SUDO_USER:-root}")" || return 1
   [ "$__sel" = cancel ] && return 1
   printf -v "$1" '%s' "$__sel"
 }
@@ -3122,7 +3402,7 @@ keys_menu() {
   local user
   section "SSH public keys" "SSH 公钥管理"
   detect_session_fp
-  pick_user user "$(L "User (number or name)" "选择用户（序号或用户名）")" || return 0
+  pick_user user || return 0
   keys_user_menu "$user"
 }
 
@@ -3163,7 +3443,7 @@ guard_self() { # refuse to act on root or on the user running this session
 }
 
 users_menu() {
-  local c="" u mode ukeys=() l
+  local c="" u mode ukeys=() l at=0
   while true; do
     tui_reset
     TUI_TITLE_EN="User management"
@@ -3178,7 +3458,8 @@ users_menu() {
     tui_add 5 "Enable account" "启用账户" "Clears the expiry that Disable set." "取消「禁用」设置的过期时间。"
     tui_add 6 "Set password" "设置密码" "For sudo and the console. SSH can stay key-only." "用于 sudo 和控制台。SSH 仍可以只允许密钥。"
     tui_add back "Back" "返回" "Return to the option bar." "返回选项栏。"
-    tui_choose c || return 0
+    tui_choose c "$at" || return 0
+    at="$TUI_AT"
     case "$c" in
       1)
         ask_new_username u || continue
@@ -3296,7 +3577,7 @@ logins_report() {
   else
     card_line "$C_DIM$(L "(none)" "（无）")$C_0"
   fi
-  if [ "$total" -gt 0 ] && ! f2b_active; then card_close "$(L "Tip: open Jail on the option bar to ban these sources automatically" "提示：在选项栏打开「封禁」，可自动封禁这些来源")"
+  if [ "$total" -gt 0 ] && ! f2b_active; then card_close "$(L "Tip: open Bans on the option bar to ban these sources automatically" "提示：在选项栏打开「封禁」，可自动封禁这些来源")"
   else card_close; fi
 
   if have who; then
@@ -3329,14 +3610,24 @@ f2b_status_show() {
 }
 
 f2b_menu() {
-  local c ip
+  local c ip at=0 picked=""
   section "fail2ban"
   if ! f2b_active; then
-    warn "fail2ban is not protecting sshd." "fail2ban 当前没有保护 sshd。"
-    if [ "$CONTAINER_KIND" = app ]; then hint "Not available inside a $VIRT container." "在 $VIRT 容器中不可用。"; return 0; fi
-    if ask_yn "$(L "Install and enable fail2ban for SSH port ${CUR_PORTS%% *} now?" "现在为 SSH 端口 ${CUR_PORTS%% *} 安装并启用 fail2ban？")" y; then
-      setup_fail2ban "${CUR_PORTS%% *}" || true
+    if [ "$CONTAINER_KIND" = app ]; then
+      warn "fail2ban is not protecting sshd." "fail2ban 当前没有保护 sshd。"
+      hint "Not available inside a $VIRT container." "在 $VIRT 容器中不可用。"
+      return 0
     fi
+    tui_reset
+    TUI_TITLE_EN="fail2ban is not protecting sshd"
+    TUI_TITLE_ZH="fail2ban 当前没有保护 sshd"
+    tui_add install "Install and enable fail2ban" "安装并启用 fail2ban" \
+      "Bans addresses that fail SSH login on port ${CUR_PORTS%% *}." \
+      "封禁在端口 ${CUR_PORTS%% *} 上反复登录失败的地址。"
+    tui_add back "Back" "返回" "Return without installing." "不安装并返回。"
+    tui_choose picked || return 0
+    [ "$picked" = install ] || return 0
+    setup_fail2ban "${CUR_PORTS%% *}" || true
     f2b_active || return 0
   fi
   while true; do
@@ -3348,7 +3639,8 @@ f2b_menu() {
     tui_add 2 "Ban an IP" "封禁 IP" "Your own address is refused." "不会封禁你自己的地址。"
     tui_add 3 "Unban all" "全部解封" "Clears every ban in the sshd jail." "清掉 sshd 监狱里的全部封禁。"
     tui_add back "Back" "返回" "Return to the option bar." "返回选项栏。"
-    tui_choose c || return 0
+    tui_choose c "$at" || return 0
+    at="$TUI_AT"
     case "$c" in
       1) ask ip "IP" ""; valid_ip "$ip" || { warn "Invalid IP." "IP 格式无效。"; continue; }
          fail2ban-client set sshd unbanip "$ip" >/dev/null 2>&1 && ok "Unbanned $ip" "已解封 $ip" || warn "$ip is not banned." "$ip 未被封禁。" ;;
@@ -3503,7 +3795,7 @@ notify_status_card() {
 }
 
 notify_menu() {
-  local c=""
+  local c="" at=0
   while true; do
     tui_reset
     TUI_TITLE_EN="Login alerts"
@@ -3515,7 +3807,8 @@ notify_menu() {
     tui_add 2 "Send a test" "发送测试消息" "Uses the channel already saved." "使用已经保存的渠道。"
     tui_add 3 "Disable alerts" "关闭提醒" "Removes the PAM line and the saved config." "去掉 PAM 那一行和已保存的配置。"
     tui_add back "Back" "返回" "Return to the option bar." "返回选项栏。"
-    tui_choose c || return 0
+    tui_choose c "$at" || return 0
+    at="$TUI_AT"
     case "$c" in
       1) notify_configure || true; pause ;;
       2) if [ -x "$NOTIFY_BIN" ] && [ -f "$NOTIFY_CONF" ]; then spin "Sending a test message" "发送测试消息" -- "$NOTIFY_BIN" test || true
@@ -3531,7 +3824,7 @@ notify_menu() {
 # Backups
 # ----------------------------------------------------------------------------
 backups_menu() {
-  local c="" dirs=() d i=0 label
+  local c="" dirs=() d i=0 label at=0
   while true; do
     dirs=()
     while IFS= read -r d; do [ -n "$d" ] && dirs+=("$d"); done < <(list_backups)
@@ -3555,7 +3848,8 @@ backups_menu() {
       "Keeps the original backup and the newest 5." \
       "保留最初的原始备份和最近 5 个。"
     tui_add back "Back" "返回" "Return to the option bar." "返回选项栏。"
-    tui_choose c || return 0
+    tui_choose c "$at" || return 0
+    at="$TUI_AT"
     case "$c" in
       back) return 0 ;;
       clean)
@@ -3605,10 +3899,37 @@ status_panel() {
   kv "$(L "Score" "安全评分")" "$(bar "$SCORE" 20) $C_BOLD$SCORE$C_0/100 $C_BOLD$SCORE_GRADE$C_0 $C_DIM($(grade_text))$C_0"
 }
 
-HOME_EN=(Overview Harden Check Keys Users Jail Logins Alerts Backup)
+status_line() {
+  local pw
+  pw="$(eff passwordauthentication)"
+  printf '  %s%s%s  %s %s%s%s  ·  %s %s  ·  %s/100 %s\n' \
+    "$C_DIM" "$(L "Now" "现状")" "$C_0" \
+    "$(L port 端口)" "$C_BOLD" "$CUR_PORTS" "$C_0" \
+    "$(L "password" "密码")" "$( [ "$pw" = no ] && L off 关闭 || L ON 开启 )" \
+    "$SCORE" "$SCORE_GRADE" >&2
+}
+
+overview_issues() {
+  local i n=0
+  for i in "${!AUD_ST[@]}"; do
+    case "${AUD_ST[i]}" in
+      FAIL|WARN)
+        [ "$n" -eq 0 ] && printf '\n  %s%s%s\n' "$C_BOLD" "$(L "Needs attention" "需要留意")" "$C_0" >&2
+        printf '    %s %s\n' "$(badge "${AUD_ST[i]}")" "${AUD_MSG[i]}" >&2
+        n=$((n + 1))
+        [ "$n" -ge 5 ] && break ;;
+    esac
+  done
+  if [ "$n" -gt 0 ]; then
+    printf '  %s%s%s\n' "$C_DIM" "$(L "Enter opens the full check." "按回车查看完整体检。")" "$C_0" >&2
+  fi
+}
+
+HOME_LAYOUT=row
+HOME_EN=(Overview Harden Check Keys Users Bans Logins Alerts Backup)
 HOME_ZH=(总览 加固 体检 公钥 用户 封禁 登录 提醒 备份)
 HOME_DEN=(
-  "This page only shows the current state. Moving along the bar does not change the server. A change happens only after you open an action and confirm it."
+  "This page shows the current state and the items that need attention. Enter opens the full check. Moving along the bar does not change the server."
   "Six steps: port, user and keys, level, root login, extra protection, then a plan. Nothing is written until you accept the plan. A failed step rolls SSH back."
   "Scores SSH, keys, the firewall, fail2ban, updates and sysctl. Read-only: it prints what to fix and does not change the server."
   "List each account's public keys, mark the key this session is using, add one, or delete one. Deleting backs the file up first."
@@ -3619,7 +3940,7 @@ HOME_DEN=(
   "List wizard backups and restore one, or delete old copies. The original pre-hardening backup is always kept."
 )
 HOME_DZH=(
-  "这里只展示这台机器的现状。在选项栏上移动不会改任何配置。进入某一项并确认之后才会修改系统。"
+  "这里展示现状和需要留意的项目。按回车打开完整体检。在选项栏上移动不会改任何配置。"
   "六步：端口、登录用户与公钥、等级、root 登录、附加防护，然后给出完整计划。接受计划之前不会写入。任一步失败都会回滚 SSH 配置。"
   "根据 SSH、公钥、防火墙、fail2ban、自动更新和内核参数打分。只给出建议，不修改服务器。"
   "按账户列出公钥，标出当前会话正在使用的那一把，可以追加或删除。删除前会先备份。"
@@ -3636,15 +3957,31 @@ tui_toggle_lang() {
   echo "$UI_LANG" >"$STATE_DIR/lang"
 }
 
+home_item() { # home_item INDEX SELECTED
+  local label
+  label="$(L "${HOME_EN[$1]}" "${HOME_ZH[$1]}")"
+  if [ "$1" = "$2" ]; then
+    if [ "$COLOR" = 1 ]; then printf '\033[44;97m %s \033[0m' "$label" >&2
+    else printf '[%s]' "$label" >&2; fi
+  else
+    printf '%s%s%s' "$C_DIM" "$label" "$C_0" >&2
+  fi
+}
+
 home_bar() {
-  local at="$1" i label cols total=0 vertical=0
+  local at="$1" i label cols total=0 row=0 w
   cols="$(tui_cols)"
+  HOME_LAYOUT=row
   for i in "${!HOME_EN[@]}"; do
     label="$(L "${HOME_EN[$i]}" "${HOME_ZH[$i]}")"
-    total=$(( total + $(dwidth "$label") + 3 ))
+    total=$(( total + $(dwidth "$label") + 2 ))
   done
-  [ "$total" -gt $(( cols - 4 )) ] && vertical=1
-  if [ "$vertical" = 1 ]; then
+  if [ "$cols" -lt 36 ]; then
+    HOME_LAYOUT=vertical
+  elif [ "$total" -gt $(( cols - 2 )) ]; then
+    HOME_LAYOUT=wrap
+  fi
+  if [ "$HOME_LAYOUT" = vertical ]; then
     for i in "${!HOME_EN[@]}"; do
       label="$(L "${HOME_EN[$i]}" "${HOME_ZH[$i]}")"
       if [ "$i" = "$at" ]; then
@@ -3659,21 +3996,23 @@ home_bar() {
   printf ' ' >&2
   for i in "${!HOME_EN[@]}"; do
     label="$(L "${HOME_EN[$i]}" "${HOME_ZH[$i]}")"
-    if [ "$i" = "$at" ]; then
-      if [ "$COLOR" = 1 ]; then printf ' \033[44;97m %s \033[0m' "$label" >&2
-      else printf ' [%s]' "$label" >&2; fi
-    else
-      printf ' %s%s%s' "$C_DIM" "$label" "$C_0" >&2
+    w=$(( $(dwidth "$label") + 2 ))
+    if [ "$HOME_LAYOUT" = wrap ] && [ "$row" -gt 0 ] && [ $(( row + w )) -gt $(( cols - 2 )) ]; then
+      printf '\n ' >&2
+      row=0
     fi
+    printf ' ' >&2
+    home_item "$i" "$at"
+    row=$(( row + w ))
   done
-  printf '  %s%s%s\n' "$C_DIM" "$(L "L language" "L 语言")" "$C_0" >&2
+  printf '\n' >&2
 }
 
 home_open() {
   case "$1" in
     0) return 0 ;;
     1) run_wizard; pause ;;
-    2) run_audit; pause ;;
+    2) run_audit; audit_followup ;;
     3) keys_menu || true ;;
     4) users_menu || true ;;
     5) f2b_menu || true ;;
@@ -3697,18 +4036,24 @@ main_menu() {
     home_bar "$at"
     printf '\n  %s%s%s\n' "$C_BOLD" "$(L "${HOME_EN[$at]}" "${HOME_ZH[$at]}")" "$C_0" >&2
     printf '  %s%s%s\n\n' "$C_DIM" "$(L "${HOME_DEN[$at]}" "${HOME_DZH[$at]}")" "$C_0" >&2
-    if [ "$at" = 0 ]; then status_panel; fi
-    if [ "$hint" = 1 ]; then
-      printf '  %s%s%s\n' "$C_Y" "$(L "Overview stays here. Move left or right to an action, then press Enter." "总览停在这里。左右移到要做的事，再按回车进入。")" "$C_0" >&2
+    if [ "$at" = 0 ]; then
+      status_panel
+      overview_issues
+    else
+      status_line
     fi
-    printf '\n  %s%s%s\n' "$C_DIM" "$(L "Left/Right move    Enter open    L language    R refresh    Q quit" "左右移动    回车进入    L 语言    R 刷新    Q 退出")" "$C_0" >&2
+    if [ "$HOME_LAYOUT" = vertical ]; then
+      printf '\n  %s%s%s\n' "$C_DIM" "$(L "Up/Down move    Enter open    1-9 jump    L language    R refresh    Q quit" "上下移动    回车进入    1-9 跳转    L 语言    R 刷新    Q 退出")" "$C_0" >&2
+    else
+      printf '\n  %s%s%s\n' "$C_DIM" "$(L "Left/Right move    Enter open    1-9 jump    L language    R refresh    Q quit" "左右移动    回车进入    1-9 跳转    L 语言    R 刷新    Q 退出")" "$C_0" >&2
+    fi
     tui_read_key key || return 0
     case "$key" in
       LEFT|UP) at=$(( (at + n - 1) % n )); hint=0 ;;
       RIGHT|DOWN) at=$(( (at + 1) % n )); hint=0 ;;
       ENTER)
-        if [ "$at" = 0 ]; then hint=1
-        else hint=0; home_open "$at"; audit_collect || true; fi ;;
+        if [ "$at" = 0 ]; then at=2; fi
+        hint=0; home_open "$at"; audit_collect || true ;;
       l|L) tui_toggle_lang; audit_collect || true; hint=0 ;;
       r|R) audit_collect || true; hint=0 ;;
       q|Q|ESC) return 0 ;;
@@ -3883,7 +4228,7 @@ main() {
       fi
       main_menu ;;
     wizard)  run_wizard ;;
-    audit)   banner; run_audit ;;
+    audit)   banner; run_audit; audit_followup ;;
     restore) run_restore ;;
     keys)    keys_menu ;;
     users)   users_menu ;;
