@@ -1521,7 +1521,9 @@ ask_sudo_mode() { # ask_sudo_mode VAR USER
   tui_add none "No sudo" "不授予 sudo" \
     "This account cannot use sudo." \
     "该账户不能使用 sudo。"
+  tui_add back "Back" "返回" "Return to the previous step." "回到上一步。"
   tui_choose __c || return 1
+  [ "$__c" = back ] && return 1
   printf -v "$1" '%s' "$__c"
 }
 
@@ -1535,7 +1537,12 @@ plan_new_user() {
       hint "A non-root sudo user is recommended: root SSH login can then be disabled entirely." \
            "建议创建一个非 root 的 sudo 用户，这样可以完全禁止 root 通过 SSH 登录。"
     fi
-    ask_yn "$(L "Create a new sudo user for SSH login?" "创建一个新的 sudo 用户用于 SSH 登录？")" "$def_create" || return 0
+    tui_yn "Create a new sudo user for SSH login?" "创建一个新的 sudo 用户用于 SSH 登录？" "$def_create" 1
+    case $? in
+      0) ;;
+      2) return 2 ;;
+      *) return 0 ;;
+    esac
     ask_new_username name || return 0
   fi
   valid_new_username "$name" || die "Invalid username: $name" "无效的用户名：$name"
@@ -1557,7 +1564,9 @@ plan_new_user() {
       tui_add 2 "Paste different keys" "粘贴其他公钥" \
         "The next screen asks you to paste them." \
         "下一步再粘贴公钥。"
+      tui_add back "Back" "返回" "Skip creating this user." "不创建这个用户。"
       tui_choose choice || { NEW_USER=""; return 0; }
+      [ "$choice" = back ] && { NEW_USER=""; return 0; }
     fi
   else
     choice=2
@@ -1712,18 +1721,53 @@ random_port() { # a free port below the default ephemeral range (no reservation 
 # ----------------------------------------------------------------------------
 # Wizard steps
 # ----------------------------------------------------------------------------
+port_ok() { # port_ok PORT -> 0 if the port can be used
+  local p="$1"
+  [[ "$p" =~ ^[0-9]+$ ]] || return 1
+  p=$((10#$p))
+  if [ "$p" -ne 22 ] && { [ "$p" -lt 1024 ] || [ "$p" -gt 65535 ]; }; then return 1; fi
+  if port_listening "$p" && ! in_list "$p" "$CUR_PORTS"; then return 1; fi
+  return 0
+}
+
 select_port() {
-  local p="$OPT_PORT" lo hi
+  local p="$OPT_PORT" lo hi choice="" keep=""
+  keep="${CUR_PORTS%% *}"
   if [ -z "$p" ]; then
-    hint "Current port: $CUR_PORTS. Enter a port, press Enter for $DEFAULT_PORT, or 'r' for a random free port." \
-         "当前端口：$CUR_PORTS。输入新端口；直接回车使用 $DEFAULT_PORT；输入 r 随机选择一个空闲端口。"
-    while true; do
-      ask p "$(L "SSH port" "SSH 端口")" "$DEFAULT_PORT"
-      case "$(lower "$p")" in r|random) p="$(random_port)"; info "Picked port $p" "已选择端口 $p" ;; esac
-      if [[ "$p" =~ ^[0-9]+$ ]] && { [ "$((10#$p))" -eq 22 ] || { [ "$((10#$p))" -ge 1024 ] && [ "$((10#$p))" -le 65535 ]; }; }; then break; fi
-      warn "Port must be 22 or between 1024 and 65535." "端口必须是 22 或 1024-65535 之间的数字。"
-      [ "$ASSUME_YES" = 1 ] && die "Invalid port: $p" "无效端口：$p"
-    done
+    if [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
+      p="$DEFAULT_PORT"
+    else
+      while true; do
+        tui_reset
+        TUI_TITLE_EN="SSH port"
+        TUI_TITLE_ZH="SSH 端口"
+        tui_add default "Use recommended port $DEFAULT_PORT" "使用推荐端口 $DEFAULT_PORT" \
+          "Current port: ${CUR_PORTS:-unknown}." "当前端口：${CUR_PORTS:-未知}。"
+        if [ -n "$keep" ] && [ "$keep" != "$DEFAULT_PORT" ]; then
+          tui_add keep "Keep current port $keep" "保持当前端口 $keep" \
+            "Leave sshd on the port it already uses." "sshd 继续使用现在的端口。"
+        fi
+        tui_add random "Pick a random free port" "随机选择一个空闲端口" \
+          "Chooses an unused port below the ephemeral range." "选择临时端口范围以下的空闲端口。"
+        tui_add custom "Type a port" "输入端口" \
+          "22, or a number from 1024 to 65535." "22，或 1024 到 65535 之间的数字。"
+        tui_add back "Back" "返回" "Leave the wizard. Nothing has been changed." "离开向导。尚未做任何修改。"
+        tui_choose choice || return 1
+        case "$choice" in
+          default) p="$DEFAULT_PORT" ;;
+          keep) p="$keep" ;;
+          random) p="$(random_port)" ;;
+          custom)
+            ask p "$(L "SSH port" "SSH 端口")" "$DEFAULT_PORT"
+            case "$(lower "$p")" in r|random) p="$(random_port)" ;; esac ;;
+          back) return 1 ;;
+        esac
+        if port_ok "$p"; then break; fi
+        warn "Port $p cannot be used. Choose 22 or 1024-65535, and make sure nothing else is listening." \
+             "端口 $p 不可用。请选择 22 或 1024-65535，并确认没有其他服务占用。"
+        p=""
+      done
+    fi
   fi
   [[ "$p" =~ ^[0-9]+$ ]] || die "Port must be numeric." "端口必须是数字。"
   p=$((10#$p))
@@ -1734,6 +1778,7 @@ select_port() {
     die "Port $p is already used by another service (check: ss -ltnp | grep :$p)." \
         "端口 $p 已被其他服务占用（检查：ss -ltnp | grep :$p）。"
   fi
+  PORT_IN_EPHEMERAL=0
   if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then
     read -r lo hi </proc/sys/net/ipv4/ip_local_port_range || true
     if [ -n "${lo:-}" ] && [ "$p" -ge "$lo" ] && [ "$p" -le "$hi" ]; then
@@ -1747,8 +1792,14 @@ select_port() {
 }
 
 select_target_user() {
-  local u="$OPT_USER" def="${SUDO_USER:-root}"
-  [ -n "$u" ] || ask u "$(L "SSH login user (keys are installed for this account)" "SSH 登录用户（公钥将安装到该账户）")" "$def"
+  local u="$OPT_USER"
+  if [ -z "$u" ]; then
+    if [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
+      u="${SUDO_USER:-root}"
+    else
+      pick_user u || return 1
+    fi
+  fi
   id "$u" >/dev/null 2>&1 || die "User not found: $u" "用户不存在：$u"
   TARGET_USER="$u"
   TARGET_HOME="$(user_field "$u" 6)"
@@ -1784,10 +1835,24 @@ collect_target_keys() { # collect_target_keys [require-new]
             "只添加公钥模式需要一把新公钥。请传入 -k/--key 或 --key-file。"
       fi
       read_keys_interactive TARGET_NEW_KEYS "$TARGET_KEY_FILE"
+    elif [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
+      :
     elif [ "$TARGET_EXISTING_KEYS" -gt 0 ]; then
-      if ! ask_yn "$(L "Use the existing key(s) without adding new ones?" "直接使用现有公钥，不再添加？")" y; then
-        read_keys_interactive TARGET_NEW_KEYS "$TARGET_KEY_FILE"
-      fi
+      local keychoice=""
+      tui_reset
+      TUI_TITLE_EN="Public keys for $TARGET_USER"
+      TUI_TITLE_ZH="$TARGET_USER 的公钥"
+      tui_add keep "Use the existing keys" "使用现有公钥" \
+        "$TARGET_EXISTING_KEYS usable key(s) are already installed." \
+        "已经安装了 $TARGET_EXISTING_KEYS 把可用公钥。"
+      tui_add add "Add more keys" "再添加公钥" \
+        "Paste a key, or type gh:username." "粘贴公钥，或输入 gh:用户名。"
+      tui_add back "Back" "返回" "Choose a different login user." "重新选择登录用户。"
+      tui_choose keychoice || return 2
+      case "$keychoice" in
+        add) read_keys_interactive TARGET_NEW_KEYS "$TARGET_KEY_FILE" ;;
+        back) return 2 ;;
+      esac
     else
       warn "No usable key found for '$TARGET_USER'. You must add at least one." "'$TARGET_USER' 没有可用公钥，至少需要添加一把。"
       read_keys_interactive TARGET_NEW_KEYS "$TARGET_KEY_FILE"
@@ -1797,7 +1862,10 @@ collect_target_keys() { # collect_target_keys [require-new]
     [ ${#TARGET_NEW_KEYS[@]} -gt 0 ] || die "No new SSH key to add. Nothing was changed." "没有新的 SSH 公钥可添加，未做任何修改。"
     return 0
   fi
-  [ $(( TARGET_EXISTING_KEYS + ${#TARGET_NEW_KEYS[@]} )) -gt 0 ] || die "No usable SSH key for '$TARGET_USER'. Cannot continue." "'$TARGET_USER' 没有可用的 SSH 公钥，无法继续。"
+  if [ $(( TARGET_EXISTING_KEYS + ${#TARGET_NEW_KEYS[@]} )) -le 0 ]; then
+    warn "No usable SSH key for '$TARGET_USER'." "'$TARGET_USER' 没有可用的 SSH 公钥。"
+    return 2
+  fi
 }
 
 select_level() {
@@ -1848,13 +1916,34 @@ decide_root_login() {
         fi
         warn "Strict disables root SSH login and no SSH user with sudo rights was found." "严格等级会禁止 root 登录，但没有找到具有 sudo 权限的 SSH 用户。"
         hint "You would need 'su' with the root password to administer the server." "之后需要用 root 密码执行 su 才能管理服务器。"
-        ask_yn "$(L "Continue anyway?" "仍然继续？")" n || die "Aborted." "已中止。"
+        tui_yn "Continue anyway?" "仍然继续？" n 1
+        case $? in
+          0) ;;
+          2) return 2 ;;
+          *) die "Aborted." "已中止。" ;;
+        esac
       fi ;;
     standard)
       if [ -n "$OPT_ROOT_LOGIN" ]; then ROOT_LOGIN="$OPT_ROOT_LOGIN"
       elif [ "$ASSUME_YES" = 1 ]; then ROOT_LOGIN=prohibit-password
       elif [ -n "$admin" ]; then
-        if ask_yn "$(L "Disable root SSH login completely (admin via '$admin' + sudo)?" "完全禁止 root 通过 SSH 登录？（改用 '$admin' + sudo 管理）")" y; then ROOT_LOGIN=no; else ROOT_LOGIN=prohibit-password; fi
+        tui_reset
+        TUI_TITLE_EN="Root SSH login"
+        TUI_TITLE_ZH="root 的 SSH 登录"
+        tui_add no "Disable root login" "完全禁止 root 登录" \
+          "Administrators log in as '$admin' and use sudo." \
+          "管理员改用 '$admin' 登录，再执行 sudo。"
+        tui_add keys "Allow root with a key only" "root 仅允许密钥登录" \
+          "Root can still log in, but only with a public key." \
+          "root 仍可登录，但只能使用公钥。"
+        tui_add back "Back" "返回" "Return to the previous step." "回到上一步。"
+        local rootpick=""
+        tui_choose rootpick || return 2
+        case "$rootpick" in
+          no) ROOT_LOGIN=no ;;
+          keys) ROOT_LOGIN=prohibit-password ;;
+          back) return 2 ;;
+        esac
       else
         ROOT_LOGIN=prohibit-password
       fi
@@ -1889,7 +1978,12 @@ decide_allow_users() {
   if [ "$OPT_ALLOW_USERS" != 1 ]; then
     hint "AllowUsers restricts SSH logins to an explicit list: $list" "AllowUsers 白名单：只允许这些用户通过 SSH 登录：$list"
     [ -n "$others" ] && warn "These users also have keys and would LOSE SSH access:$others" "以下用户也有公钥，启用后将无法再通过 SSH 登录：$others"
-    ask_yn "$(L "Enable AllowUsers?" "启用 AllowUsers 白名单？")" "$def" || return 0
+    tui_yn "Enable AllowUsers? Only this list could log in: $list" "启用 AllowUsers 白名单？启用后只有这些用户能登录：$list" "$def" 1
+    case $? in
+      0) ;;
+      2) return 2 ;;
+      *) return 0 ;;
+    esac
     local extra=""
     ask extra "$(L "Additional users to allow (space separated, empty for none)" "额外允许的用户（空格分隔，留空表示没有）")" ""
     for u in $extra; do
@@ -1899,13 +1993,25 @@ decide_allow_users() {
   ALLOW_USERS="$list"
 }
 
+wizard_ask() { # wizard_ask "en" "zh" y|n -> sets WIZARD_YES, returns 2 on back
+  tui_yn "$1" "$2" "$3" 1
+  case $? in
+    0) WIZARD_YES=1; return 0 ;;
+    2) return 2 ;;
+    *) WIZARD_YES=0; return 0 ;;
+  esac
+}
+
 select_modules() {
   local def=n
+  WIZARD_YES=0
   [ "$LEVEL" != basic ] && def=y
+  DO_FIREWALL=0 DO_FAIL2BAN=0 DO_AUTOUPD=0 DO_SYSCTL=0 DO_NOTIFY=0
   # Firewall opening is a safety measure, on by default whenever a firewall is active
   if [ -n "$OPT_FIREWALL" ]; then DO_FIREWALL="$OPT_FIREWALL"
   elif [ "$FW" != none ]; then
-    if ask_yn "$(L "Open TCP $PORT in the active firewall ($FW)?" "在当前防火墙（$FW）中放行 TCP $PORT？")" y; then DO_FIREWALL=1; fi
+    wizard_ask "Open TCP $PORT in the active firewall ($FW)?" "在当前防火墙（$FW）中放行 TCP $PORT？" y || return 2
+    DO_FIREWALL="$WIZARD_YES"
   else
     hint "No active host firewall detected — remember your provider's security group / cloud firewall." \
          "未检测到主机防火墙——别忘了在云服务商的安全组/防火墙中放行新端口。"
@@ -1916,16 +2022,26 @@ select_modules() {
     return 0
   fi
   if [ -n "$OPT_FAIL2BAN" ]; then DO_FAIL2BAN="$OPT_FAIL2BAN"
-  elif ask_yn "$(L "Install fail2ban (ban IPs with repeated SSH failures)?" "安装 fail2ban（自动封禁反复登录失败的 IP）？")" "$def"; then DO_FAIL2BAN=1; fi
+  else
+    wizard_ask "Install fail2ban (ban IPs with repeated SSH failures)?" "安装 fail2ban（自动封禁反复登录失败的 IP）？" "$def" || return 2
+    DO_FAIL2BAN="$WIZARD_YES"
+  fi
   if [ -n "$OPT_AUTOUPD" ]; then DO_AUTOUPD="$OPT_AUTOUPD"
-  elif ask_yn "$(L "Enable automatic security updates?" "启用自动安全更新？")" "$def"; then DO_AUTOUPD=1; fi
+  else
+    wizard_ask "Enable automatic security updates?" "启用自动安全更新？" "$def" || return 2
+    DO_AUTOUPD="$WIZARD_YES"
+  fi
   if [ "$CONTAINER_KIND" = system ]; then
     hint "System container ($VIRT): kernel sysctl hardening is usually not permitted; skipped." \
          "系统容器（$VIRT）通常不允许修改内核参数，跳过 sysctl 加固。"
   elif [ -n "$OPT_SYSCTL" ]; then DO_SYSCTL="$OPT_SYSCTL"
-  elif ask_yn "$(L "Apply kernel/network sysctl hardening?" "应用内核/网络参数（sysctl）加固？")" "$def"; then DO_SYSCTL=1; fi
+  else
+    wizard_ask "Apply kernel/network sysctl hardening?" "应用内核/网络参数（sysctl）加固？" "$def" || return 2
+    DO_SYSCTL="$WIZARD_YES"
+  fi
   if [ "$ASSUME_YES" = 0 ] && [ "$(eff usepam)" = yes ] && [ ! -f "$NOTIFY_CONF" ]; then
-    if ask_yn "$(L "Set up login alerts (Telegram / WeCom / DingTalk / Feishu / webhook) afterwards?" "完成后配置登录提醒（Telegram / 企业微信 / 钉钉 / 飞书 / Webhook）？")" n; then DO_NOTIFY=1; fi
+    wizard_ask "Set up login alerts afterwards?" "完成后配置登录提醒？" n || return 2
+    DO_NOTIFY="$WIZARD_YES"
   fi
 }
 
@@ -2788,41 +2904,77 @@ run_wizard() {
   load_eff || die "Could not read the effective sshd configuration (sshd -T)." "无法读取 sshd 实际生效配置（sshd -T）。"
   refresh_cur_ports
 
-  wstep 1 "SSH port" "SSH 端口"
-  select_port
-
-  wstep 2 "Login user & public keys" "登录用户与公钥"
-  select_target_user
-  load_eff || true   # re-evaluate with the target user (Match blocks)
-  collect_target_keys
-  check_authorized_keys_file
-  check_account_usable "$TARGET_USER"
-
-  wstep 3 "Hardening level" "加固等级"
-  select_level || { info "Cancelled. Nothing was changed." "已取消，未做任何修改。"; return 0; }
-
-  wstep 4 "Accounts & root login" "账户与 root 登录"
-  local need_admin=0
-  if [ "$LEVEL" != basic ] && { [ "$TARGET_USER" = root ] || ! user_has_sudo "$TARGET_USER"; }; then need_admin=1; fi
-  if [ -n "$OPT_NEW_USER" ] || [ "$ASSUME_YES" = 0 ]; then plan_new_user "$need_admin"; fi
-  decide_root_login
-  decide_allow_users
-  case "$ROOT_LOGIN" in
-    no) ok "Root SSH login: disabled" "root 登录：禁止" ;;
-    prohibit-password|without-password) ok "Root SSH login: key only" "root 登录：仅允许密钥" ;;
-    *) ok "Root SSH login: unchanged (passwords are disabled for everyone)" "root 登录：不变（所有用户的密码登录都会关闭）" ;;
-  esac
-
-  wstep 5 "Extra protection" "附加防护"
-  select_modules
-
-  wstep 6 "Review" "确认计划"
-  show_plan
-  if [ "$DRY_RUN" = 1 ]; then
-    ok "Dry run: no changes were made." "试运行：未做任何修改。"
-    return 0
-  fi
-  ask_yn "$(L "Apply these changes now?" "现在执行以上修改？")" y || { info "Cancelled. Nothing was changed." "已取消，未做任何修改。"; return 0; }
+  local step=1 need_admin=0 rc=0 planpick=""
+  while [ "$step" -le 6 ]; do
+    case "$step" in
+      1)
+        wstep 1 "SSH port" "SSH 端口"
+        select_port || { info "Cancelled. Nothing was changed." "已取消，未做任何修改。"; return 0; }
+        step=2 ;;
+      2)
+        wstep 2 "Login user & public keys" "登录用户与公钥"
+        if ! select_target_user; then step=1; continue; fi
+        load_eff || true
+        TARGET_NEW_KEYS=()
+        collect_target_keys; rc=$?
+        if [ "$rc" = 2 ]; then step=2; continue; fi
+        check_authorized_keys_file
+        check_account_usable "$TARGET_USER"
+        step=3 ;;
+      3)
+        wstep 3 "Hardening level" "加固等级"
+        select_level || { step=2; continue; }
+        step=4 ;;
+      4)
+        wstep 4 "Accounts & root login" "账户与 root 登录"
+        need_admin=0
+        NEW_USER=""; NEW_USER_SUDO=""; NEW_USER_KEYSRC=""; NEW_USER_KEYS=()
+        if [ "$LEVEL" != basic ] && { [ "$TARGET_USER" = root ] || ! user_has_sudo "$TARGET_USER"; }; then need_admin=1; fi
+        if [ -n "$OPT_NEW_USER" ] || [ "$ASSUME_YES" = 0 ]; then
+          plan_new_user "$need_admin"; rc=$?
+          if [ "$rc" = 2 ]; then step=3; continue; fi
+        fi
+        decide_root_login; rc=$?
+        if [ "$rc" = 2 ]; then step=3; continue; fi
+        decide_allow_users; rc=$?
+        if [ "$rc" = 2 ]; then step=3; continue; fi
+        case "$ROOT_LOGIN" in
+          no) ok "Root SSH login: disabled" "root 登录：禁止" ;;
+          prohibit-password|without-password) ok "Root SSH login: key only" "root 登录：仅允许密钥" ;;
+          *) ok "Root SSH login: unchanged (passwords are disabled for everyone)" "root 登录：不变（所有用户的密码登录都会关闭）" ;;
+        esac
+        step=5 ;;
+      5)
+        wstep 5 "Extra protection" "附加防护"
+        select_modules || { step=4; continue; }
+        step=6 ;;
+      6)
+        wstep 6 "Review" "确认计划"
+        show_plan
+        if [ "$DRY_RUN" = 1 ]; then
+          ok "Dry run: no changes were made." "试运行：未做任何修改。"
+          return 0
+        fi
+        if [ "$ASSUME_YES" = 1 ] || [ -z "$TTY_FD" ]; then
+          :
+        else
+          tui_reset
+          TUI_TITLE_EN="Apply this plan?"
+          TUI_TITLE_ZH="执行这份计划？"
+          tui_add apply "Apply these changes" "执行以上修改" \
+            "Nothing has been written yet. A failed step rolls SSH back." \
+            "目前尚未写入。任一步失败都会回滚 SSH 配置。"
+          tui_add back "Back" "返回" "Change the extra protection choices." "返回修改附加防护。"
+          tui_add cancel "Cancel" "取消" "Leave without changing the server." "不修改服务器并离开。"
+          tui_choose planpick || { info "Cancelled. Nothing was changed." "已取消，未做任何修改。"; return 0; }
+          case "$planpick" in
+            back) step=5; continue ;;
+            cancel) info "Cancelled. Nothing was changed." "已取消，未做任何修改。"; return 0 ;;
+          esac
+        fi
+        step=7 ;;
+    esac
+  done
 
   section "Accounts & keys" "账户与公钥"
   TARGET_KEY_FILE="$(ensure_ssh_dir "$TARGET_USER")"
