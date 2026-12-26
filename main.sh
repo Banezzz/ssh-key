@@ -1820,7 +1820,9 @@ select_level() {
   tui_add strict "strict" "严格" \
     "Also disables root login, forwarding and tunnels, and keeps modern algorithms only. Breaks VS Code Remote-SSH and ssh -L/-D." \
     "同时禁止 root 登录、端口转发和隧道，只保留现代算法。VS Code Remote-SSH 和 ssh -L/-D 会不可用。"
-  tui_choose picked || return 1
+  tui_add back "Back" "返回" "Return to the previous step." "回到上一步。"
+  tui_choose picked "$(tui_index_of "${LEVEL:-standard}")" || return 1
+  [ "$picked" = back ] && return 1
   LEVEL="$picked"
   ok "Level: $(level_name "$LEVEL")" "等级：$(level_name "$LEVEL")"
 }
@@ -3160,7 +3162,7 @@ keys_add() { # keys_add USER
 }
 
 keys_user_menu() { # keys_user_menu USER
-  local user="$1" c=""
+  local user="$1" c="" at=0
   while true; do
     tui_reset
     TUI_TITLE_EN="SSH keys · $user"
@@ -3174,7 +3176,8 @@ keys_user_menu() { # keys_user_menu USER
       "Choose lines to remove. The file is backed up first." \
       "选择要删除的行。删除前会先备份。"
     tui_add back "Back" "返回" "Return to the option bar." "返回选项栏。"
-    tui_choose c || return 0
+    tui_choose c "$at" || return 0
+    at="$TUI_AT"
     case "$c" in
       a) keys_add "$user" || true; pause ;;
       d) keys_delete "$user" || true; pause ;;
@@ -3202,7 +3205,7 @@ pick_user() { # pick_user VAR "prompt" -> one of the login users
   done < <(login_users)
   [ ${#TUI_KEYS[@]} -gt 0 ] || { warn "No login-capable user found." "没有可登录的用户。"; return 1; }
   tui_add cancel "Cancel" "取消" "Return without choosing." "不选择并返回。"
-  tui_choose __sel || return 1
+  tui_choose __sel "$(tui_index_of "${SUDO_USER:-root}")" || return 1
   [ "$__sel" = cancel ] && return 1
   printf -v "$1" '%s' "$__sel"
 }
@@ -3252,7 +3255,7 @@ guard_self() { # refuse to act on root or on the user running this session
 }
 
 users_menu() {
-  local c="" u mode ukeys=() l
+  local c="" u mode ukeys=() l at=0
   while true; do
     tui_reset
     TUI_TITLE_EN="User management"
@@ -3267,7 +3270,8 @@ users_menu() {
     tui_add 5 "Enable account" "启用账户" "Clears the expiry that Disable set." "取消「禁用」设置的过期时间。"
     tui_add 6 "Set password" "设置密码" "For sudo and the console. SSH can stay key-only." "用于 sudo 和控制台。SSH 仍可以只允许密钥。"
     tui_add back "Back" "返回" "Return to the option bar." "返回选项栏。"
-    tui_choose c || return 0
+    tui_choose c "$at" || return 0
+    at="$TUI_AT"
     case "$c" in
       1)
         ask_new_username u || continue
@@ -3418,14 +3422,24 @@ f2b_status_show() {
 }
 
 f2b_menu() {
-  local c ip
+  local c ip at=0 picked=""
   section "fail2ban"
   if ! f2b_active; then
-    warn "fail2ban is not protecting sshd." "fail2ban 当前没有保护 sshd。"
-    if [ "$CONTAINER_KIND" = app ]; then hint "Not available inside a $VIRT container." "在 $VIRT 容器中不可用。"; return 0; fi
-    if ask_yn "$(L "Install and enable fail2ban for SSH port ${CUR_PORTS%% *} now?" "现在为 SSH 端口 ${CUR_PORTS%% *} 安装并启用 fail2ban？")" y; then
-      setup_fail2ban "${CUR_PORTS%% *}" || true
+    if [ "$CONTAINER_KIND" = app ]; then
+      warn "fail2ban is not protecting sshd." "fail2ban 当前没有保护 sshd。"
+      hint "Not available inside a $VIRT container." "在 $VIRT 容器中不可用。"
+      return 0
     fi
+    tui_reset
+    TUI_TITLE_EN="fail2ban is not protecting sshd"
+    TUI_TITLE_ZH="fail2ban 当前没有保护 sshd"
+    tui_add install "Install and enable fail2ban" "安装并启用 fail2ban" \
+      "Bans addresses that fail SSH login on port ${CUR_PORTS%% *}." \
+      "封禁在端口 ${CUR_PORTS%% *} 上反复登录失败的地址。"
+    tui_add back "Back" "返回" "Return without installing." "不安装并返回。"
+    tui_choose picked || return 0
+    [ "$picked" = install ] || return 0
+    setup_fail2ban "${CUR_PORTS%% *}" || true
     f2b_active || return 0
   fi
   while true; do
@@ -3437,7 +3451,8 @@ f2b_menu() {
     tui_add 2 "Ban an IP" "封禁 IP" "Your own address is refused." "不会封禁你自己的地址。"
     tui_add 3 "Unban all" "全部解封" "Clears every ban in the sshd jail." "清掉 sshd 监狱里的全部封禁。"
     tui_add back "Back" "返回" "Return to the option bar." "返回选项栏。"
-    tui_choose c || return 0
+    tui_choose c "$at" || return 0
+    at="$TUI_AT"
     case "$c" in
       1) ask ip "IP" ""; valid_ip "$ip" || { warn "Invalid IP." "IP 格式无效。"; continue; }
          fail2ban-client set sshd unbanip "$ip" >/dev/null 2>&1 && ok "Unbanned $ip" "已解封 $ip" || warn "$ip is not banned." "$ip 未被封禁。" ;;
@@ -3592,7 +3607,7 @@ notify_status_card() {
 }
 
 notify_menu() {
-  local c=""
+  local c="" at=0
   while true; do
     tui_reset
     TUI_TITLE_EN="Login alerts"
@@ -3604,7 +3619,8 @@ notify_menu() {
     tui_add 2 "Send a test" "发送测试消息" "Uses the channel already saved." "使用已经保存的渠道。"
     tui_add 3 "Disable alerts" "关闭提醒" "Removes the PAM line and the saved config." "去掉 PAM 那一行和已保存的配置。"
     tui_add back "Back" "返回" "Return to the option bar." "返回选项栏。"
-    tui_choose c || return 0
+    tui_choose c "$at" || return 0
+    at="$TUI_AT"
     case "$c" in
       1) notify_configure || true; pause ;;
       2) if [ -x "$NOTIFY_BIN" ] && [ -f "$NOTIFY_CONF" ]; then spin "Sending a test message" "发送测试消息" -- "$NOTIFY_BIN" test || true
@@ -3620,7 +3636,7 @@ notify_menu() {
 # Backups
 # ----------------------------------------------------------------------------
 backups_menu() {
-  local c="" dirs=() d i=0 label
+  local c="" dirs=() d i=0 label at=0
   while true; do
     dirs=()
     while IFS= read -r d; do [ -n "$d" ] && dirs+=("$d"); done < <(list_backups)
@@ -3644,7 +3660,8 @@ backups_menu() {
       "Keeps the original backup and the newest 5." \
       "保留最初的原始备份和最近 5 个。"
     tui_add back "Back" "返回" "Return to the option bar." "返回选项栏。"
-    tui_choose c || return 0
+    tui_choose c "$at" || return 0
+    at="$TUI_AT"
     case "$c" in
       back) return 0 ;;
       clean)
